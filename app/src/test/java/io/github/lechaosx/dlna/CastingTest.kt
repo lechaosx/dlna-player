@@ -65,7 +65,7 @@ class CastingTest {
         }
     }
 
-    @Test fun identifiesExtensionlessStremioStream() {
+    @Test fun identifiesExtensionlessStream() {
         server.createContext("/hash/0") { exchange ->
             exchange.responseHeaders.add("Content-Type", "video/x-matroska")
             exchange.sendResponseHeaders(200, -1)
@@ -131,5 +131,6 @@ class CastingTest {
         assertEquals(listOf("SetAVTransportURI", "Play", "GetTransportInfo", "Stop"), actions)
         assertTrue(requests.first().contains("<CurrentURI>$base/video.mp4</CurrentURI>"))
         assertTrue(requests.first().contains("http-get:*:video/mp4:*"))
+        assertTrue(requests.first().contains("&lt;dc:title&gt;Video&lt;/dc:title&gt;"))
     }
 }

@@ -71,7 +71,7 @@ class DlnaRenderer(
             <DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/"
                 xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/">
               <item id="1" parentID="0" restricted="1">
-                <dc:title>Stremio</dc:title>
+                <dc:title>Video</dc:title>
                 <upnp:class>object.item.videoItem</upnp:class>
                 <res protocolInfo="http-get:*:$mime:*">$url</res>
               </item>

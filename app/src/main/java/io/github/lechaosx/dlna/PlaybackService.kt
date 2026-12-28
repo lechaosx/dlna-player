@@ -61,7 +61,7 @@ class PlaybackService : Service() {
             val action = PendingIntent.getService(this, 0, stop, PendingIntent.FLAG_IMMUTABLE)
             startForeground(1, Notification.Builder(this, "tv")
                 .setSmallIcon(R.drawable.tv)
-                .setContentTitle("Play on TV")
+                .setContentTitle(getString(R.string.app_name))
                 .setOngoing(true)
                 .addAction(Notification.Action.Builder(null, "Stop", action).build())
                 .build())
