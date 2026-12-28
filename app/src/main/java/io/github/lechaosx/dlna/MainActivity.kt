@@ -2,6 +2,7 @@ package io.github.lechaosx.dlna
 
 import android.Manifest.permission.ACCESS_LOCAL_NETWORK
 import android.Manifest.permission.POST_NOTIFICATIONS
+import android.animation.ValueAnimator
 import android.app.Activity
 import android.content.Intent
 import android.content.pm.PackageManager.PERMISSION_GRANTED
@@ -10,10 +11,11 @@ import android.os.Build
 import android.os.Bundle
 import android.view.Gravity
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
+import android.view.animation.AlphaAnimation
+import android.view.animation.Animation
 import android.widget.Button
 import android.widget.ImageView
 import android.widget.LinearLayout
-import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.TextView
 import kotlinx.coroutines.MainScope
@@ -90,9 +92,9 @@ class MainActivity : Activity() {
         fun title(label: String) {
             content.addView(TextView(this).apply {
                 text = label
-                textSize = 24f
+                textSize = 36f
                 setTextColor(getColor(R.color.cream))
-                typeface = Typeface.DEFAULT_BOLD
+                typeface = resources.getFont(R.font.big_shoulders_bold)
                 gravity = Gravity.CENTER
                 setPadding(0, space, 0, space)
             })
@@ -111,11 +113,17 @@ class MainActivity : Activity() {
                 setOnClickListener { click() }
             }, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { topMargin = space / 2 })
         }
-        if (state == Playback.Searching || state is Playback.Starting) {
-            content.addView(ProgressBar(this))
-        } else {
-            content.addView(ImageView(this).apply { setImageResource(R.drawable.tv) })
-        }
+        content.addView(ImageView(this).apply {
+            setImageResource(R.drawable.tv)
+            val waiting = state == Playback.Searching || state is Playback.Starting
+            if (waiting && ValueAnimator.areAnimatorsEnabled()) {
+                startAnimation(AlphaAnimation(1f, 0.3f).apply {
+                    duration = 1100
+                    repeatMode = Animation.REVERSE
+                    repeatCount = Animation.INFINITE
+                })
+            }
+        })
         when (state) {
             Playback.Searching -> title("Searching for TVs…")
             is Playback.Pick -> {
