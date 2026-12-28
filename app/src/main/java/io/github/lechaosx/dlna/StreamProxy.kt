@@ -21,6 +21,8 @@ import okhttp3.Request
 import okhttp3.Response as HttpResponse
 
 private val log = Logger.getLogger("DLNA")
+private const val BYTE_SEEK = "DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000"
+private val byteRange = Regex("""bytes \d+-\d+/(?:\d+|\*)""", RegexOption.IGNORE_CASE)
 
 private fun filename(disposition: String): String? {
     val encoded = Regex("""(?i);\s*filename\*\s*=\s*UTF-8'[^']*'([^;]+)""").find(disposition)
@@ -74,6 +76,7 @@ class StreamProxy(
     private val knownType = formats[extension] ?: type?.takeIf { it in formats.values }
     private val supplied = title?.cleanTitle()?.takeUnless { "://" in it || it.startsWith("magnet:", true) }
     private val headers = if (knownType == null || supplied == null) probe() else null
+    val features = if (headers?.get("Accept-Ranges").equals("bytes", true)) BYTE_SEEK else "*"
     val mime = knownType ?: headers?.get("Content-Type")?.substringBefore(';')?.trim()?.lowercase()
         ?.takeIf { it in formats.values } ?: "video/mp4"
     val title = supplied ?: headers?.get("Content-Disposition")?.let(::filename)?.let(::fileTitle)
@@ -121,8 +124,18 @@ class StreamProxy(
             else response.body.byteStream()
         val result = if (length >= 0) newFixedLengthResponse(status, contentType, stream, length)
             else newChunkedResponse(status, contentType, stream)
-        for (name in listOf("Accept-Ranges", "Content-Range")) {
-            response.header(name)?.let { result.addHeader(name, it) }
+        val contentRange = response.header("Content-Range")
+        contentRange?.let { result.addHeader("Content-Range", it) }
+        val accepts = response.header("Accept-Ranges")
+        val partial = response.code == 206 && byteRange.matches(contentRange.orEmpty())
+        if (partial || (response.code == 200 && accepts.equals("bytes", true))) {
+            // LG webOS uses DLNA feature headers to enable seeking on the remote.
+            result.addHeader("Accept-Ranges", "bytes")
+            result.addHeader("contentFeatures.dlna.org", BYTE_SEEK)
+            result.addHeader("transferMode.dlna.org", "Streaming")
+            result.addHeader("realTimeInfo.dlna.org", "DLNA.ORG_TLAG=*")
+        } else if (accepts != null) {
+            result.addHeader("Accept-Ranges", accepts)
         }
         result.closeConnection(true)
         return result

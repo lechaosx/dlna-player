@@ -88,6 +88,7 @@ class CastingTest {
                     exchange.sendResponseHeaders(200, -1)
                 }
                 exchange.requestHeaders.getFirst("Range") == "bytes=3-" -> {
+                    exchange.responseHeaders.remove("Accept-Ranges")
                     exchange.responseHeaders.add("Content-Range", "bytes 3-5/6")
                     exchange.sendResponseHeaders(206, 3)
                     exchange.responseBody.write("def".toByteArray())
@@ -110,15 +111,20 @@ class CastingTest {
             head.requestMethod = "HEAD"
             assertEquals(6L, head.contentLengthLong)
             assertEquals("video/x-matroska", head.contentType)
+            assertEquals("Streaming", head.getHeaderField("transferMode.dlna.org"))
+            assertEquals("DLNA.ORG_TLAG=*", head.getHeaderField("realTimeInfo.dlna.org"))
+            assertTrue(head.getHeaderField("contentFeatures.dlna.org").orEmpty().startsWith("DLNA.ORG_OP=01;"))
             val partial = url.openConnection() as java.net.HttpURLConnection
             partial.setRequestProperty("Range", "bytes=3-")
             assertEquals(206, partial.responseCode)
+            assertEquals(head.getHeaderField("contentFeatures.dlna.org"), partial.getHeaderField("contentFeatures.dlna.org"))
             assertEquals("bytes", partial.getHeaderField("Accept-Ranges"))
             assertEquals("bytes 3-5/6", partial.getHeaderField("Content-Range"))
             assertEquals("def", partial.inputStream.bufferedReader().use { it.readText() })
             val invalid = url.openConnection() as java.net.HttpURLConnection
             invalid.setRequestProperty("Range", "bytes=8-")
             assertEquals(416, invalid.responseCode)
+            assertNull(invalid.getHeaderField("contentFeatures.dlna.org"))
             assertEquals("bytes */6", invalid.getHeaderField("Content-Range"))
             val other = URL(url, "/other").openConnection() as java.net.HttpURLConnection
             assertEquals(404, other.responseCode)
@@ -135,6 +141,7 @@ class CastingTest {
             assertEquals("video/x-matroska", proxy.mime)
             assertTrue(proxy.url.endsWith(".mkv"))
             assertEquals("Video", proxy.title)
+            assertNull(URL(proxy.url).openConnection().getHeaderField("contentFeatures.dlna.org"))
         }
     }
 
@@ -281,7 +288,15 @@ class CastingTest {
         assertTrue(requests.first().contains("http-get:*:video/mp4:*"))
         assertTrue(requests.first().contains("&lt;dc:title&gt;Video&lt;/dc:title&gt;"))
         val title = "A & B <Čas> 🎞"
-        renderer.play("$base/video.mp4", "video/mp4", title)
+        server.createContext("/video.mp4") { exchange ->
+            exchange.responseHeaders.add("Accept-Ranges", "bytes")
+            exchange.sendResponseHeaders(200, -1)
+            exchange.close()
+        }
+        StreamProxy(host, host, client, "$base/video.mp4").use { proxy ->
+            renderer.play(proxy.url, proxy.mime, title, proxy.features)
+        }
+        assertTrue(requests[4].contains("http-get:*:video/mp4:DLNA.ORG_OP=01;"))
         val parser = DocumentBuilderFactory.newInstance().newDocumentBuilder()
         val envelope = parser.parse(requests.last { "<CurrentURIMetaData>" in it }.byteInputStream())
         val metadata = envelope.getElementsByTagName("CurrentURIMetaData").item(0).textContent

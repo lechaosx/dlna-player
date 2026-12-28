@@ -124,7 +124,7 @@ class PlaybackService : Service() {
         StreamProxy(local, tv.address, client, requireNotNull(intent.dataString), intent.type, title).use { proxy ->
             currentCoroutineContext().ensureActive()
             try {
-                tv.play(proxy.url, proxy.mime, proxy.title)
+                tv.play(proxy.url, proxy.mime, proxy.title, proxy.features)
                 val started = tv.monitor {
                     val playing = Playback.Playing(tv.name, proxy.title)
                     status.value = playing

@@ -86,14 +86,14 @@ class DlnaRenderer(
             .post(envelope.toRequestBody("text/xml; charset=utf-8".toMediaType())).build())
     }
 
-    fun play(url: String, mime: String, title: String = "Video") {
+    fun play(url: String, mime: String, title: String = "Video", features: String = "*") {
         val metadata = """
             <DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/"
                 xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/">
               <item id="1" parentID="0" restricted="1">
                 <dc:title>${title.xmlText()}</dc:title>
                 <upnp:class>object.item.videoItem</upnp:class>
-                <res protocolInfo="http-get:*:$mime:*">${url.xmlText()}</res>
+                <res protocolInfo="http-get:*:$mime:$features">${url.xmlText()}</res>
               </item>
             </DIDL-Lite>
         """.trimIndent().xmlText()
