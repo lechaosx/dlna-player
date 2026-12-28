@@ -119,7 +119,7 @@ class PlaybackService : Service() {
             }
         }
         status.value = Playback.Starting(tv.name)
-        val client = OkHttpClient.Builder().readTimeout(5, TimeUnit.MINUTES).build()
+        val client = OkHttpClient.Builder().readTimeout(0, TimeUnit.SECONDS).build()
         val title = intent.getStringExtra(Intent.EXTRA_TITLE)
         StreamProxy(local, tv.address, client, requireNotNull(intent.dataString), intent.type, title).use { proxy ->
             currentCoroutineContext().ensureActive()
