@@ -18,6 +18,8 @@ internal class RendererFault(val code: Int?) : IOException("HTTP 500")
 
 private fun Element.value(tag: String) = getElementsByTagNameNS("*", tag).item(0)?.textContent?.trim()
 
+private fun String.xmlText() = replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
 private fun OkHttpClient.xml(request: Request): Element =
     newCall(request).execute().use { response ->
         if (!response.isSuccessful && response.code != 500) throw IOException("HTTP ${response.code}")
@@ -84,18 +86,18 @@ class DlnaRenderer(
             .post(envelope.toRequestBody("text/xml; charset=utf-8".toMediaType())).build())
     }
 
-    fun play(url: String, mime: String) {
+    fun play(url: String, mime: String, title: String = "Video") {
         val metadata = """
             <DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/"
                 xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/">
               <item id="1" parentID="0" restricted="1">
-                <dc:title>Video</dc:title>
+                <dc:title>${title.xmlText()}</dc:title>
                 <upnp:class>object.item.videoItem</upnp:class>
-                <res protocolInfo="http-get:*:$mime:*">$url</res>
+                <res protocolInfo="http-get:*:$mime:*">${url.xmlText()}</res>
               </item>
             </DIDL-Lite>
-        """.trimIndent().replace("<", "&lt;").replace(">", "&gt;")
-        val arguments = "<CurrentURI>$url</CurrentURI><CurrentURIMetaData>$metadata</CurrentURIMetaData>"
+        """.trimIndent().xmlText()
+        val arguments = "<CurrentURI>${url.xmlText()}</CurrentURI><CurrentURIMetaData>$metadata</CurrentURIMetaData>"
         try {
             startup.command("SetAVTransportURI", arguments)
         } catch (fault: RendererFault) {

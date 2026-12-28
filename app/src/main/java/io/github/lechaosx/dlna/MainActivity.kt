@@ -133,7 +133,16 @@ class MainActivity : Activity() {
                 }
             }
             is Playback.Starting -> title("Connecting to ${state.name}…")
-            is Playback.Playing -> title("Playing on ${state.name}")
+            is Playback.Playing -> {
+                title(state.title)
+                content.addView(TextView(this).apply {
+                    text = state.description
+                    textSize = 17f
+                    setTextColor(getColor(R.color.teal))
+                    gravity = Gravity.CENTER
+                    setPadding(0, 0, 0, space / 2)
+                })
+            }
             is Playback.Failure -> {
                 title(state.message)
                 button("Retry", ::open)

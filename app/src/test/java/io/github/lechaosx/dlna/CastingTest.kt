@@ -4,6 +4,7 @@ import com.sun.net.httpserver.HttpServer
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.URL
+import javax.xml.parsers.DocumentBuilderFactory
 import okhttp3.OkHttpClient
 import kotlinx.coroutines.test.runTest
 import org.junit.After
@@ -17,6 +18,65 @@ class CastingTest {
     private val client = OkHttpClient()
 
     @After fun shutdown() = server.stop(0)
+
+    @Test fun stoppingWhileBufferingClosesTheUpstreamSocket() {
+        java.net.ServerSocket(0, 1, host).use { origin ->
+            origin.soTimeout = 3000
+            val source = "http://127.0.0.1:${origin.localPort}/clip.mp4"
+            val proxy = StreamProxy(host, host, client, source, title = "Clip")
+            val tv = java.util.concurrent.CompletableFuture.supplyAsync {
+                URL(proxy.url).openStream().use { it.read() }
+            }
+            origin.accept().use { socket ->
+                socket.soTimeout = 3000
+                val input = socket.getInputStream().bufferedReader()
+                while (!input.readLine().isNullOrEmpty()) {}
+                socket.getOutputStream().write("HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\na".toByteArray())
+                assertEquals('a'.code, tv.get(3, java.util.concurrent.TimeUnit.SECONDS))
+                proxy.close()
+                assertEquals(-1, input.read())
+            }
+        }
+    }
+
+    @Test fun resumesInterruptedRangeWithoutRepeatingBytesOrExtendingTheRequestedEnd() {
+        val ranges = mutableListOf<String>()
+        server.createContext("/clip.mp4") { exchange ->
+            val range = exchange.requestHeaders.getFirst("Range")
+            ranges += range
+            val start = range.substringAfter('=').substringBefore('-').toInt()
+            exchange.responseHeaders.add("Content-Range", "bytes $start-4/6")
+            exchange.sendResponseHeaders(206, 5L - start)
+            exchange.responseBody.write("abcde".substring(start, if (start == 1) 3 else start + 1).toByteArray())
+            exchange.responseBody.flush()
+            if (start == 1) Thread.sleep(400)
+            exchange.close()
+        }
+        val short = client.newBuilder().readTimeout(300, java.util.concurrent.TimeUnit.MILLISECONDS).build()
+        StreamProxy(host, host, short, "$base/clip.mp4", title = "Clip").use { proxy ->
+            val connection = URL(proxy.url).openConnection()
+            connection.setRequestProperty("Range", "bytes=1-4")
+            assertEquals("bcde", connection.inputStream.bufferedReader().use { it.readText() })
+        }
+        assertEquals(listOf("bytes=1-4", "bytes=3-4", "bytes=4-4"), ranges)
+    }
+
+    @Test fun rejectsMismatchedRangeAfterPrematureEnd() {
+        var requests = 0
+        server.createContext("/clip.mp4") { exchange ->
+            requests++
+            exchange.responseHeaders.add("Accept-Ranges", "bytes")
+            if (requests > 1) exchange.responseHeaders.add("Content-Range", "bytes 0-3/4")
+            exchange.sendResponseHeaders(if (requests == 1) 200 else 206, 4)
+            exchange.responseBody.write((if (requests == 1) "ab" else "abcd").toByteArray())
+            exchange.responseBody.flush()
+            exchange.close()
+        }
+        StreamProxy(host, host, client, "$base/clip.mp4", title = "Clip").use { proxy ->
+            assertEquals("ab", URL(proxy.url).readText())
+        }
+        assertEquals(2, requests)
+    }
 
     @Test fun forwardsRangesAndMetadataOnlyToTheCurrentSession() {
         server.createContext("/video.mkv") { exchange ->
@@ -74,6 +134,51 @@ class CastingTest {
         StreamProxy(host, host, client, "$base/hash/0", "video/*").use { proxy ->
             assertEquals("video/x-matroska", proxy.mime)
             assertTrue(proxy.url.endsWith(".mkv"))
+            assertEquals("Video", proxy.title)
+        }
+    }
+
+    @Test fun usesCallerTitleBeforeProbingAndPrefersUtf8DispositionToUrl() {
+        val requests = mutableListOf<String>()
+        server.createContext("/trailer.mp4") { exchange ->
+            requests += exchange.requestMethod
+            exchange.responseHeaders.add("Content-Disposition",
+                "attachment; filename=trailer.mp4; filename*=UTF-8''%C4%8Cas%20A+B.mp4")
+            exchange.sendResponseHeaders(200, -1)
+            exchange.close()
+        }
+        val source = "$base/trailer.mp4"
+        StreamProxy(host, host, client, source, title = "A & B").use {
+            assertEquals("A & B", it.title)
+        }
+        assertTrue(requests.isEmpty())
+        StreamProxy(host, host, client, source).use { assertEquals("Čas A+B", it.title) }
+        assertEquals(listOf("HEAD"), requests)
+    }
+
+    @Test fun readsFilenameAndTypeTogetherAndFallsBackToReadableUrl() {
+        var probes = 0
+        server.createContext("/movie") { exchange ->
+            probes++
+            exchange.responseHeaders.add("Content-Disposition", """inline; filename="One; Two.mkv"""")
+            exchange.responseHeaders.add("Content-Type", "video/x-matroska")
+            exchange.sendResponseHeaders(200, -1)
+            exchange.close()
+        }
+        StreamProxy(host, host, client, "$base/movie").use {
+            assertEquals("One; Two", it.title)
+            assertEquals("video/x-matroska", it.mime)
+        }
+        assertEquals(1, probes)
+        StreamProxy(host, host, client, "$base/A%20Movie.mp4?token=hidden").use {
+            assertEquals("A Movie", it.title)
+        }
+        val signed = "$base/A%20Movie.mp4?token=hidden"
+        StreamProxy(host, host, client, signed, title = signed).use {
+            assertEquals("A Movie", it.title)
+        }
+        StreamProxy(host, host, client, "$base/0123456789abcdef0123456789abcdef.mkv").use {
+            assertEquals("Video", it.title)
         }
     }
 
@@ -175,5 +280,12 @@ class CastingTest {
         assertTrue(requests.first().contains("<CurrentURI>$base/video.mp4</CurrentURI>"))
         assertTrue(requests.first().contains("http-get:*:video/mp4:*"))
         assertTrue(requests.first().contains("&lt;dc:title&gt;Video&lt;/dc:title&gt;"))
+        val title = "A & B <Čas> 🎞"
+        renderer.play("$base/video.mp4", "video/mp4", title)
+        val parser = DocumentBuilderFactory.newInstance().newDocumentBuilder()
+        val envelope = parser.parse(requests.last { "<CurrentURIMetaData>" in it }.byteInputStream())
+        val metadata = envelope.getElementsByTagName("CurrentURIMetaData").item(0).textContent
+        val didl = parser.parse(metadata.byteInputStream())
+        assertEquals(title, didl.getElementsByTagName("dc:title").item(0).textContent)
     }
 }

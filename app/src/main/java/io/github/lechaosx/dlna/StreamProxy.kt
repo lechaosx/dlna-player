@@ -2,28 +2,82 @@ package io.github.lechaosx.dlna
 
 import fi.iki.elonen.NanoHTTPD
 import fi.iki.elonen.NanoHTTPD.Response.Status
+import java.io.EOFException
+import java.io.FilterInputStream
 import java.io.IOException
 import java.net.InetAddress
+import java.net.ProtocolException
+import java.net.SocketTimeoutException
+import java.net.URLDecoder
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import java.util.logging.Logger
+import okhttp3.Call
+import okhttp3.EventListener
+import okhttp3.Headers
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.Response as HttpResponse
+
+private val log = Logger.getLogger("DLNA")
+
+private fun filename(disposition: String): String? {
+    val encoded = Regex("""(?i);\s*filename\*\s*=\s*UTF-8'[^']*'([^;]+)""").find(disposition)
+    if (encoded != null) {
+        try {
+            return URLDecoder.decode(encoded.groupValues[1].trim().replace("+", "%2B"), "UTF-8")
+        } catch (_: IllegalArgumentException) {
+            // Invalid percent escapes can still have a plain filename fallback.
+        }
+    }
+    return Regex("""(?i);\s*filename\s*=\s*("[^"]*"|[^;]+)""").find(disposition)
+        ?.groupValues?.get(1)?.trim()?.removeSurrounding("\"")
+}
+
+private fun String.cleanTitle() = filterNot { it.isISOControl() || it == '\uFFFE' || it == '\uFFFF' }
+    .trim().take(200).dropLastWhile { it.isHighSurrogate() }.ifBlank { null }
 
 class StreamProxy(
     local: InetAddress,
     private val tv: InetAddress,
-    private val client: OkHttpClient,
+    client: OkHttpClient,
     source: String,
     type: String? = null,
+    title: String? = null,
 ) : NanoHTTPD(local.hostAddress, 0), AutoCloseable {
+    // OkHttp's dispatcher stops tracking blocking calls once headers arrive, before the body is read.
+    private val active = ConcurrentHashMap.newKeySet<Call>()
+    @Volatile private var closed = false
+    private val mediaClient = client.newBuilder().eventListener(object : EventListener() {
+        override fun callStart(call: Call) {
+            active.add(call)
+            if (closed) call.cancel()
+        }
+
+        override fun callEnd(call: Call) {
+            active.remove(call)
+        }
+
+        override fun callFailed(call: Call, ioe: IOException) {
+            active.remove(call)
+        }
+    }).build()
+
     private val upstream = Request.Builder().url(source).header("Accept-Encoding", "identity").build()
     private val formats = mapOf(
         "mp4" to "video/mp4", "mkv" to "video/x-matroska", "avi" to "video/x-msvideo",
         "webm" to "video/webm", "ts" to "video/mp2t", "mpg" to "video/mpeg",
     )
-    private val extension = upstream.url.pathSegments.last().substringAfterLast('.', "").lowercase()
-    val mime = formats[extension] ?: type?.takeIf { it in formats.values }
-        ?: probeType()?.takeIf { it in formats.values } ?: "video/mp4"
+    private val leaf = upstream.url.pathSegments.last()
+    private val extension = leaf.substringAfterLast('.', "").lowercase()
+    private val knownType = formats[extension] ?: type?.takeIf { it in formats.values }
+    private val supplied = title?.cleanTitle()?.takeUnless { "://" in it || it.startsWith("magnet:", true) }
+    private val headers = if (knownType == null || supplied == null) probe() else null
+    val mime = knownType ?: headers?.get("Content-Type")?.substringBefore(';')?.trim()?.lowercase()
+        ?.takeIf { it in formats.values } ?: "video/mp4"
+    val title = supplied ?: headers?.get("Content-Disposition")?.let(::filename)?.let(::fileTitle)
+        ?: leaf.takeIf { extension in formats }?.let(::fileTitle) ?: "Video"
     private val path = "/${UUID.randomUUID()}/video.${formats.entries.first { it.value == mime }.key}"
 
     init {
@@ -32,10 +86,16 @@ class StreamProxy(
 
     val url = "http://${local.hostAddress}:$listeningPort$path"
 
-    private fun probeType(): String? = try {
-        val call = client.newCall(upstream.newBuilder().head().build())
+    private fun fileTitle(filename: String): String? {
+        val name = filename.substringAfterLast('/').substringAfterLast('\\').substringBeforeLast('.')
+        if (name.matches(Regex("[a-zA-Z0-9_-]{24,}")) || name.none { it.isLetter() }) return null
+        return name.cleanTitle()
+    }
+
+    private fun probe(): Headers? = try {
+        val call = mediaClient.newCall(upstream.newBuilder().head().build())
         call.timeout().timeout(4, TimeUnit.SECONDS)
-        call.execute().use { it.header("Content-Type")?.substringBefore(';')?.trim()?.lowercase() }
+        call.execute().use { if (it.isSuccessful) it.headers else null }
     } catch (_: IOException) {
         null
     }
@@ -48,14 +108,17 @@ class StreamProxy(
         val request = upstream.newBuilder().method(session.method.name, null)
         session.headers["range"]?.let { request.header("Range", it) }
         val response = try {
-            client.newCall(request.build()).execute()
-        } catch (_: IOException) {
+            mediaClient.newCall(request.build()).execute()
+        } catch (e: IOException) {
+            log.warning("Source request failed: " + e.javaClass.simpleName)
             return newFixedLengthResponse(Status.INTERNAL_ERROR, MIME_PLAINTEXT, "")
         }
+        if (!response.isSuccessful) log.warning("Source HTTP " + response.code)
         val status = Status.lookup(response.code) ?: Status.INTERNAL_ERROR
         val contentType = response.header("Content-Type")?.takeIf { it.startsWith("video/") } ?: mime
         val length = response.header("Content-Length")?.toLongOrNull() ?: -1L
-        val stream = response.body.byteStream()
+        val stream = if (session.method == Method.GET && length > 0) mediaStream(response, length)
+            else response.body.byteStream()
         val result = if (length >= 0) newFixedLengthResponse(status, contentType, stream, length)
             else newChunkedResponse(status, contentType, stream)
         for (name in listOf("Accept-Ranges", "Content-Range")) {
@@ -65,8 +128,51 @@ class StreamProxy(
         return result
     }
 
+    private fun mediaStream(response: HttpResponse, length: Long): java.io.InputStream {
+        val body = response.body.byteStream()
+        val range = when {
+            response.code == 206 -> response.header("Content-Range")
+            response.code == 200 && response.header("Accept-Ranges").equals("bytes", true) ->
+                "bytes 0-" + (length - 1) + "/" + length
+            else -> null
+        } ?: return body
+        val start = range.substringAfter("bytes ").substringBefore('-').toLongOrNull() ?: return body
+        val end = range.substringAfter('-').substringBefore('/').toLongOrNull() ?: return body
+        if (end - start + 1 != length) return body
+        return object : FilterInputStream(body) {
+            private var next = start
+            private var lastAttempt = start
+
+            override fun read(buffer: ByteArray, offset: Int, count: Int): Int {
+                if (next > end) return -1
+                val read = try {
+                    super.read(buffer, offset, count).also { if (it == -1) throw EOFException() }
+                } catch (e: IOException) {
+                    if (next == lastAttempt || closed ||
+                        (e !is SocketTimeoutException && e !is EOFException && e !is ProtocolException)
+                    ) throw e
+                    lastAttempt = next
+                    log.warning("Resuming source after " + e.javaClass.simpleName)
+                    super.close()
+                    val request = upstream.newBuilder().header("Range", "bytes=$next-$end")
+                    response.header("ETag")?.takeUnless { it.startsWith("W/") }?.let { request.header("If-Range", it) }
+                    val retry = mediaClient.newCall(request.build()).execute()
+                    if (retry.code != 206 || retry.header("Content-Range") != "bytes $next-$end/" + range.substringAfter('/')) {
+                        retry.close()
+                        throw IOException("Source rejected stream resume")
+                    }
+                    `in` = retry.body.byteStream()
+                    return read(buffer, offset, count)
+                }
+                next += read
+                return read
+            }
+        }
+    }
+
     override fun close() {
+        closed = true
+        active.forEach { it.cancel() }
         stop()
-        client.dispatcher.cancelAll()
     }
 }

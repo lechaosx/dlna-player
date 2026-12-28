@@ -20,7 +20,9 @@ sealed interface Playback {
     data object Searching : Playback
     data class Pick(val devices: List<String>) : Playback
     data class Starting(val name: String) : Playback
-    data class Playing(val name: String) : Playback
+    data class Playing(val name: String, val title: String) : Playback {
+        val description get() = "Streaming to $name"
+    }
     data class Failure(val message: String) : Playback
     data object Finished : Playback
 }
@@ -34,7 +36,10 @@ class PlaybackService : Service() {
 
         fun start(context: Context, source: Intent) {
             status.value = Playback.Searching
+            val title = source.getCharSequenceExtra(Intent.EXTRA_TITLE)?.takeIf { it.isNotBlank() }
+                ?: source.getCharSequenceExtra("title")
             context.startForegroundService(Intent(context, PlaybackService::class.java)
+                .putExtra(Intent.EXTRA_TITLE, title?.toString())
                 .setDataAndType(source.data, source.type))
         }
 
@@ -52,20 +57,26 @@ class PlaybackService : Service() {
 
     override fun onBind(intent: Intent) = null
 
+    private fun notification(playing: Playback.Playing? = null): Notification {
+        val stop = Intent(this, PlaybackService::class.java).setAction(STOP)
+        val action = PendingIntent.getService(this, 0, stop, PendingIntent.FLAG_IMMUTABLE)
+        return Notification.Builder(this, "tv")
+            .setSmallIcon(R.drawable.tv)
+            .setContentTitle(playing?.title ?: getString(R.string.app_name))
+            .setContentText(playing?.description)
+            .setOnlyAlertOnce(true)
+            .setOngoing(true)
+            .addAction(Notification.Action.Builder(null, "Stop", action).build())
+            .build()
+    }
+
     override fun onStartCommand(intent: Intent, flags: Int, startId: Int): Int {
         val previous = session
         val stopping = intent.action == STOP
         if (!stopping) {
             val manager = getSystemService(NotificationManager::class.java)
             manager.createNotificationChannel(NotificationChannel("tv", "Playback", NotificationManager.IMPORTANCE_LOW))
-            val stop = Intent(this, PlaybackService::class.java).setAction(STOP)
-            val action = PendingIntent.getService(this, 0, stop, PendingIntent.FLAG_IMMUTABLE)
-            startForeground(1, Notification.Builder(this, "tv")
-                .setSmallIcon(R.drawable.tv)
-                .setContentTitle(getString(R.string.app_name))
-                .setOngoing(true)
-                .addAction(Notification.Action.Builder(null, "Stop", action).build())
-                .build())
+            startForeground(1, notification())
         }
         session = scope.launch {
             control.dispatcher.cancelAll()
@@ -108,12 +119,17 @@ class PlaybackService : Service() {
             }
         }
         status.value = Playback.Starting(tv.name)
-        val client = OkHttpClient.Builder().readTimeout(60, TimeUnit.SECONDS).build()
-        StreamProxy(local, tv.address, client, requireNotNull(intent.dataString), intent.type).use { proxy ->
+        val client = OkHttpClient.Builder().readTimeout(5, TimeUnit.MINUTES).build()
+        val title = intent.getStringExtra(Intent.EXTRA_TITLE)
+        StreamProxy(local, tv.address, client, requireNotNull(intent.dataString), intent.type, title).use { proxy ->
             currentCoroutineContext().ensureActive()
             try {
-                tv.play(proxy.url, proxy.mime)
-                val started = tv.monitor { status.value = Playback.Playing(tv.name) }
+                tv.play(proxy.url, proxy.mime, proxy.title)
+                val started = tv.monitor {
+                    val playing = Playback.Playing(tv.name, proxy.title)
+                    status.value = playing
+                    startForeground(1, notification(playing))
+                }
                 return if (started) Playback.Finished else Playback.Failure("TV couldn’t start playback")
             } finally {
                 if (!currentCoroutineContext().isActive) runCatching { tv.stop() }
