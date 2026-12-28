@@ -98,6 +98,49 @@ class CastingTest {
         assertTrue(polls >= 16)
     }
 
+    @Test fun stopsAndRetriesOnlyWhenTheRendererRejectsTheTransition() {
+        val actions = mutableListOf<String>()
+        val faults = mutableListOf(701, null, 714, 701, 701)
+        server.createContext("/transport") { exchange ->
+            val action = exchange.requestHeaders.getFirst("SOAPAction").substringAfter('#').trim('"')
+            actions += action
+            val fault = if (action == "SetAVTransportURI") faults.removeAt(0) else null
+            val body = if (fault == null) "<Envelope/>" else """
+                <s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><s:Fault><detail>
+                  <UPnPError xmlns="urn:schemas-upnp-org:control-1-0"><errorCode>$fault</errorCode></UPnPError>
+                </detail></s:Fault></s:Body></s:Envelope>
+            """
+            exchange.sendResponseHeaders(if (fault == null) 200 else 500, body.length.toLong())
+            exchange.responseBody.use { it.write(body.toByteArray()) }
+        }
+        val tv = DlnaRenderer("LG", "lg", host, client, "urn:schemas-upnp-org:service:AVTransport:1",
+            okhttp3.Request.Builder().url("$base/transport").build().url)
+        tv.play("$base/video.mp4", "video/mp4")
+        assertEquals(listOf("SetAVTransportURI", "Stop", "SetAVTransportURI", "Play"), actions)
+        actions.clear()
+        assertThrows(java.io.IOException::class.java) { tv.play("$base/video.mp4", "video/mp4") }
+        assertEquals(listOf("SetAVTransportURI"), actions)
+        actions.clear()
+        assertThrows(java.io.IOException::class.java) { tv.play("$base/video.mp4", "video/mp4") }
+        assertEquals(listOf("SetAVTransportURI", "Stop", "SetAVTransportURI"), actions)
+    }
+
+    @Test fun allowsLoadingMediaToExceedThePollingTimeout() {
+        var paused = true
+        server.createContext("/transport") { exchange ->
+            Thread.sleep(200)
+            val response = if (paused) "<Envelope><errorCode>701</errorCode></Envelope>" else "<Envelope/>"
+            exchange.sendResponseHeaders(if (paused) 500 else 200, response.length.toLong())
+            paused = false
+            exchange.responseBody.use { it.write(response.toByteArray()) }
+        }
+        val shortTimeout = client.newBuilder().callTimeout(100, java.util.concurrent.TimeUnit.MILLISECONDS).build()
+        val tv = DlnaRenderer("LG", "lg", host, shortTimeout, "urn:schemas-upnp-org:service:AVTransport:1",
+            okhttp3.Request.Builder().url("$base/transport").build().url)
+        tv.play("$base/video.mp4", "video/mp4")
+        assertThrows(java.io.IOException::class.java) { tv.state() }
+    }
+
     @Test fun discoversAndControlsRenderer() {
         server.createContext("/device.xml") { exchange ->
             val xml = """

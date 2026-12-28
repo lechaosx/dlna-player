@@ -3,6 +3,7 @@ package io.github.lechaosx.dlna
 import java.io.IOException
 import kotlinx.coroutines.delay
 import java.net.InetAddress
+import java.util.concurrent.TimeUnit
 import javax.xml.parsers.DocumentBuilderFactory
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
@@ -11,18 +12,29 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.w3c.dom.Element
+import org.xml.sax.SAXException
+
+internal class RendererFault(val code: Int?) : IOException("HTTP 500")
 
 private fun Element.value(tag: String) = getElementsByTagNameNS("*", tag).item(0)?.textContent?.trim()
 
 private fun OkHttpClient.xml(request: Request): Element =
     newCall(request).execute().use { response ->
-        if (!response.isSuccessful) throw IOException("HTTP ${response.code}")
+        if (!response.isSuccessful && response.code != 500) throw IOException("HTTP ${response.code}")
         val source = response.body.source()
         require(!source.request(512 * 1024L))
         val xml = source.readUtf8()
         require("<!DOCTYPE" !in xml)
-        DocumentBuilderFactory.newInstance().apply { isNamespaceAware = true }
-            .newDocumentBuilder().parse(xml.byteInputStream()).documentElement
+        val root = try {
+            DocumentBuilderFactory.newInstance().apply { isNamespaceAware = true }
+                .newDocumentBuilder().parse(xml.byteInputStream()).documentElement
+        } catch (e: SAXException) {
+            throw IOException("Invalid renderer response", e)
+        }
+        if (response.code == 500) {
+            throw RendererFault(root.value("errorCode")?.toIntOrNull())
+        }
+        root
     }
 
 fun rendererFrom(reply: String, host: InetAddress, client: OkHttpClient): DlnaRenderer? {
@@ -52,7 +64,13 @@ class DlnaRenderer(
     private val type: String,
     private val endpoint: HttpUrl,
 ) {
-    private fun command(action: String, arguments: String = ""): Element {
+    // The TV can buffer a stream before acknowledging a transport change.
+    private val startup = client.newBuilder()
+        .callTimeout(60, TimeUnit.SECONDS)
+        .readTimeout(60, TimeUnit.SECONDS)
+        .build()
+
+    private fun OkHttpClient.command(action: String, arguments: String = ""): Element {
         val envelope = """
             <s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"
                 s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">
@@ -61,7 +79,7 @@ class DlnaRenderer(
               </u:$action></s:Body>
             </s:Envelope>
         """.trimIndent()
-        return client.xml(Request.Builder().url(endpoint)
+        return xml(Request.Builder().url(endpoint)
             .header("SOAPAction", "\"$type#$action\"")
             .post(envelope.toRequestBody("text/xml; charset=utf-8".toMediaType())).build())
     }
@@ -77,11 +95,19 @@ class DlnaRenderer(
               </item>
             </DIDL-Lite>
         """.trimIndent().replace("<", "&lt;").replace(">", "&gt;")
-        command("SetAVTransportURI", "<CurrentURI>$url</CurrentURI><CurrentURIMetaData>$metadata</CurrentURIMetaData>")
-        command("Play", "<Speed>1</Speed>")
+        val arguments = "<CurrentURI>$url</CurrentURI><CurrentURIMetaData>$metadata</CurrentURIMetaData>"
+        try {
+            startup.command("SetAVTransportURI", arguments)
+        } catch (fault: RendererFault) {
+            if (fault.code != 701) throw fault
+            // Some LG renderers require stopping a paused stream before accepting a new URI.
+            startup.command("Stop")
+            startup.command("SetAVTransportURI", arguments)
+        }
+        startup.command("Play", "<Speed>1</Speed>")
     }
 
-    fun state() = command("GetTransportInfo").value("CurrentTransportState")
+    fun state() = client.command("GetTransportInfo").value("CurrentTransportState")
 
     suspend fun monitor(onPlaying: () -> Unit): Boolean {
         var playing = false
@@ -107,6 +133,6 @@ class DlnaRenderer(
     }
 
     fun stop() {
-        command("Stop")
+        client.command("Stop")
     }
 }

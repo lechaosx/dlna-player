@@ -8,6 +8,7 @@ import android.app.Service
 import android.content.Intent
 import android.content.Context
 import android.net.ConnectivityManager
+import android.util.Log
 import java.net.Inet4Address
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.*
@@ -67,13 +68,22 @@ class PlaybackService : Service() {
                 .build())
         }
         session = scope.launch {
+            control.dispatcher.cancelAll()
             withContext(NonCancellable) { previous?.cancelAndJoin() }
             ensureActive()
             status.value = try {
                 if (stopping) Playback.Finished else cast(intent)
             } catch (e: CancellationException) {
                 throw e
-            } catch (_: Exception) {
+            } catch (e: Exception) {
+                ensureActive()
+                val stage = when (status.value) {
+                    is Playback.Starting -> "Starting playback"
+                    is Playback.Playing -> "Monitoring playback"
+                    else -> "Discovering TVs"
+                }
+                val reason = (e as? RendererFault)?.code?.let { "UPnP $it" } ?: e.javaClass.simpleName
+                Log.w("DLNA", "$stage failed: $reason")
                 Playback.Failure("Couldn’t connect to the TV")
             }
             stopSelf(startId)
@@ -100,6 +110,7 @@ class PlaybackService : Service() {
         status.value = Playback.Starting(tv.name)
         val client = OkHttpClient.Builder().readTimeout(60, TimeUnit.SECONDS).build()
         StreamProxy(local, tv.address, client, requireNotNull(intent.dataString), intent.type).use { proxy ->
+            currentCoroutineContext().ensureActive()
             try {
                 tv.play(proxy.url, proxy.mime)
                 val started = tv.monitor { status.value = Playback.Playing(tv.name) }
@@ -111,6 +122,7 @@ class PlaybackService : Service() {
     }
 
     override fun onDestroy() {
+        control.dispatcher.cancelAll()
         scope.cancel()
         super.onDestroy()
     }
