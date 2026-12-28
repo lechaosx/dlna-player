@@ -1,0 +1,112 @@
+package io.github.lechaosx.dlna
+
+import java.io.IOException
+import kotlinx.coroutines.delay
+import java.net.InetAddress
+import javax.xml.parsers.DocumentBuilderFactory
+import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.w3c.dom.Element
+
+private fun Element.value(tag: String) = getElementsByTagNameNS("*", tag).item(0)?.textContent?.trim()
+
+private fun OkHttpClient.xml(request: Request): Element =
+    newCall(request).execute().use { response ->
+        if (!response.isSuccessful) throw IOException("HTTP ${response.code}")
+        val source = response.body.source()
+        require(!source.request(512 * 1024L))
+        val xml = source.readUtf8()
+        require("<!DOCTYPE" !in xml)
+        DocumentBuilderFactory.newInstance().apply { isNamespaceAware = true }
+            .newDocumentBuilder().parse(xml.byteInputStream()).documentElement
+    }
+
+fun rendererFrom(reply: String, host: InetAddress, client: OkHttpClient): DlnaRenderer? {
+    val location = reply.lineSequence().firstOrNull { it.startsWith("location:", ignoreCase = true) }
+        ?.substringAfter(':')?.trim()?.toHttpUrlOrNull() ?: return null
+    if (location.host != host.hostAddress) return null
+    val root = client.xml(Request.Builder().url(location).build())
+    val base = root.value("URLBase")?.toHttpUrlOrNull() ?: location
+    val services = root.getElementsByTagNameNS("*", "service")
+    for (index in 0 until services.length) {
+        val service = services.item(index) as Element
+        val type = service.value("serviceType") ?: continue
+        if (!type.matches(Regex("urn:schemas-upnp-org:service:AVTransport:[0-9]+"))) continue
+        val endpoint = base.resolve(service.value("controlURL") ?: continue) ?: continue
+        if (endpoint.host != host.hostAddress) continue
+        return DlnaRenderer(root.value("friendlyName") ?: location.host, root.value("UDN") ?: location.host,
+            host, client, type, endpoint)
+    }
+    return null
+}
+
+class DlnaRenderer(
+    val name: String,
+    val id: String,
+    val address: InetAddress,
+    private val client: OkHttpClient,
+    private val type: String,
+    private val endpoint: HttpUrl,
+) {
+    private fun command(action: String, arguments: String = ""): Element {
+        val envelope = """
+            <s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"
+                s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">
+              <s:Body><u:$action xmlns:u="$type">
+                <InstanceID>0</InstanceID>$arguments
+              </u:$action></s:Body>
+            </s:Envelope>
+        """.trimIndent()
+        return client.xml(Request.Builder().url(endpoint)
+            .header("SOAPAction", "\"$type#$action\"")
+            .post(envelope.toRequestBody("text/xml; charset=utf-8".toMediaType())).build())
+    }
+
+    fun play(url: String, mime: String) {
+        val metadata = """
+            <DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/"
+                xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/">
+              <item id="1" parentID="0" restricted="1">
+                <dc:title>Stremio</dc:title>
+                <upnp:class>object.item.videoItem</upnp:class>
+                <res protocolInfo="http-get:*:$mime:*">$url</res>
+              </item>
+            </DIDL-Lite>
+        """.trimIndent().replace("<", "&lt;").replace(">", "&gt;")
+        command("SetAVTransportURI", "<CurrentURI>$url</CurrentURI><CurrentURIMetaData>$metadata</CurrentURIMetaData>")
+        command("Play", "<Speed>1</Speed>")
+    }
+
+    fun state() = command("GetTransportInfo").value("CurrentTransportState")
+
+    suspend fun monitor(onPlaying: () -> Unit): Boolean {
+        var playing = false
+        var attempts = 0
+        var errors = 0
+        while (playing || attempts++ < 60) {
+            delay(if (playing) 5000 else 1500)
+            val current = try {
+                state().also { errors = 0 }
+            } catch (e: IOException) {
+                if (++errors >= 3) throw e
+                continue
+            }
+            when (current) {
+                "PLAYING" -> if (!playing) {
+                    playing = true
+                    onPlaying()
+                }
+                "STOPPED", "NO_MEDIA_PRESENT" -> if (playing) return true
+            }
+        }
+        return false
+    }
+
+    fun stop() {
+        command("Stop")
+    }
+}
