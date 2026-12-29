@@ -21,7 +21,7 @@ sealed interface Playback {
     data class Pick(val devices: List<String>) : Playback
     data class Starting(val name: String) : Playback
     data class Playing(val title: String, val description: String) : Playback
-    data class Failure(val message: String) : Playback
+    data class Failure(val message: String, val source: Intent? = null) : Playback
     data object Finished : Playback
 }
 
@@ -56,10 +56,12 @@ class PlaybackService : Service() {
     override fun onBind(intent: Intent) = null
 
     private fun notification(playing: Playback.Playing? = null): Notification {
+        val show = Intent(this, MainActivity::class.java).setAction(Intent.ACTION_MAIN)
         val stop = Intent(this, PlaybackService::class.java).setAction(STOP)
         val action = PendingIntent.getService(this, 0, stop, PendingIntent.FLAG_IMMUTABLE)
         return Notification.Builder(this, "tv")
             .setSmallIcon(R.drawable.tv)
+            .setContentIntent(PendingIntent.getActivity(this, 0, show, PendingIntent.FLAG_IMMUTABLE))
             .setContentTitle(playing?.title ?: getString(R.string.app_name))
             .setContentText(playing?.description)
             .setOnlyAlertOnce(true)
@@ -101,7 +103,7 @@ class PlaybackService : Service() {
                 })
             }
             ensureActive()
-            status.value = result
+            status.value = if (result is Playback.Failure) result.copy(source = intent) else result
             if (result is Playback.Failure) {
                 val error = Notification.Builder(this@PlaybackService, "tv")
                     .setSmallIcon(R.drawable.tv)

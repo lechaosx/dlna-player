@@ -43,6 +43,10 @@ class MainActivity : Activity() {
     }
 
     private fun open() {
+        if (intent.action == Intent.ACTION_MAIN || intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0) {
+            observe()
+            return
+        }
         if (intent.action != Intent.ACTION_VIEW || intent.scheme !in listOf("http", "https")) {
             finish()
             return
@@ -145,7 +149,9 @@ class MainActivity : Activity() {
             }
             is Playback.Failure -> {
                 title(state.message)
-                button("Retry", ::open)
+                button("Retry") {
+                    if (state.source == null) open() else PlaybackService.start(this, state.source)
+                }
             }
             Playback.Finished -> return finish()
         }
