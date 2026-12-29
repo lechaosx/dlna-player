@@ -243,16 +243,17 @@ class CastingTest {
     }
 
     @Test fun allowsSlowStartupAndTransientPollFailures() = runTest {
-        var polls = 0
-        server.createContext("/transport") { exchange ->
-            polls++
-            val state = when (polls) {
-                in 1..12 -> "TRANSITIONING"
-                13, 15 -> "PLAYING"
-                else -> "STOPPED"
+        val states = buildList {
+            for (state in listOf("TRANSITIONING", "LG_TRANSITIONING", "PAUSED_PLAYBACK")) {
+                repeat(81) { add(state) }
             }
+            addAll(listOf("PLAYING", "PAUSED_PLAYBACK", "UNAVAILABLE", "PLAYING", "STOPPED"))
+        }.iterator()
+        server.createContext("/transport") { exchange ->
+            val state = if (states.hasNext()) states.next() else "STOPPED"
             val body = "<Envelope><CurrentTransportState>$state</CurrentTransportState></Envelope>".toByteArray()
-            exchange.sendResponseHeaders(if (polls == 14) 503 else 200, body.size.toLong())
+            exchange.responseHeaders.add("Connection", "close")
+            exchange.sendResponseHeaders(if (state == "UNAVAILABLE") 503 else 200, body.size.toLong())
             exchange.responseBody.use { it.write(body) }
         }
         val tv = DlnaRenderer("LG", "lg", host, client, "urn:schemas-upnp-org:service:AVTransport:1",
@@ -260,7 +261,8 @@ class CastingTest {
         var playing = false
         assertTrue(tv.monitor { playing = true })
         assertTrue(playing)
-        assertTrue(polls >= 16)
+        assertFalse(states.hasNext())
+        assertFalse(tv.monitor { fail("Stopped TV reported as playing") })
     }
 
     @Test fun stopsAndRetriesOnlyWhenTheRendererRejectsTheTransition() {

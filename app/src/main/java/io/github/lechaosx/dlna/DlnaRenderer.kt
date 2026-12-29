@@ -135,6 +135,7 @@ class DlnaRenderer(
                 continue
             }
             when (current) {
+                "TRANSITIONING", "LG_TRANSITIONING", "PAUSED_PLAYBACK" -> attempts = 0
                 "PLAYING" -> if (!playing) {
                     playing = true
                     onPlaying()
