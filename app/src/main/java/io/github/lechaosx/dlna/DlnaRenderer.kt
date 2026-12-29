@@ -86,25 +86,14 @@ class DlnaRenderer(
             .post(envelope.toRequestBody("text/xml; charset=utf-8".toMediaType())).build())
     }
 
-    fun play(
-        url: String,
-        mime: String,
-        title: String = "Video",
-        features: String = "*",
-        subtitleUrl: String? = null,
-    ) {
-        val captions = subtitleUrl?.xmlText()
-        val attributes = if (captions == null) "" else
-            """ xmlns:pv="http://www.pv.com/pvns/" pv:subtitleFileUri="$captions" pv:subtitleFileType="SRT""""
-        val subtitle = if (captions == null) "" else
-            """<res protocolInfo="http-get:*:text/srt:*">$captions</res>"""
+    fun play(url: String, mime: String, title: String = "Video", features: String = "*") {
         val metadata = """
             <DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/"
                 xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/">
               <item id="1" parentID="0" restricted="1">
                 <dc:title>${title.xmlText()}</dc:title>
                 <upnp:class>object.item.videoItem</upnp:class>
-                <res protocolInfo="http-get:*:$mime:$features"$attributes>${url.xmlText()}</res>$subtitle
+                <res protocolInfo="http-get:*:$mime:$features">${url.xmlText()}</res>
               </item>
             </DIDL-Lite>
         """.trimIndent().xmlText()

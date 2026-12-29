@@ -19,59 +19,6 @@ class CastingTest {
 
     @After fun shutdown() = server.stop(0)
 
-    @Test fun prefersEnabledHttpSubtitlesOverFirstAvailable() {
-        val extras = mapOf(
-            "subs" to arrayOf("file:///local.srt", "$base/en.srt", "$base/cs.srt"),
-            "subs.enable" to arrayOf("$base/cs.srt"),
-        )
-        assertEquals(listOf("$base/cs.srt", "$base/en.srt"), subtitleTracks(extras::get))
-        assertEquals(listOf("$base/en.srt"), subtitleTracks(mapOf("subtitleUrl" to "$base/en.srt")::get))
-        assertTrue(subtitleTracks { null }.isEmpty())
-    }
-
-    @Test fun relaysSessionSubtitlesAndConvertsUtf8WebVtt() {
-        val srt = "1\n00:00:01,000 --> 00:00:02,200\nČas\n\n2\n00:01:02,020 --> 00:01:03,000\nHello"
-        val vtt = "WEBVTT\r\n\r\nid\r\n00:01.000 --> 00:02.200 line:0\r\nČas\r\n\r\n01:02.020 --> 00:01:03.000\r\nHello"
-        for (text in listOf(srt, vtt)) {
-            val path = if (text == srt) "/captions.srt" else "/captions.vtt"
-            var fetched = false
-            server.createContext(path) { exchange ->
-                fetched = true
-                val body = text.toByteArray()
-                exchange.sendResponseHeaders(200, body.size.toLong())
-                exchange.responseBody.use { it.write(body) }
-            }
-            StreamProxy(host, host, client, "$base/video.mp4", title = "Movie",
-                subtitle = "$base$path?token=hidden").use { proxy ->
-                assertFalse(fetched)
-                val url = URL(requireNotNull(proxy.subtitleUrl))
-                assertEquals(URL(proxy.url).path.substringBeforeLast('.') + ".srt", url.file)
-                val head = url.openConnection() as java.net.HttpURLConnection
-                head.requestMethod = "HEAD"
-                assertEquals(srt.toByteArray().size, head.contentLength)
-                assertEquals(srt, url.readText())
-                val wrong = URL(url, "/other/video.srt").openConnection() as java.net.HttpURLConnection
-                assertEquals(404, wrong.responseCode)
-            }
-        }
-    }
-
-    @Test fun badSubtitlesLeaveVideoPlayable() {
-        server.createContext("/movie.mp4") { exchange ->
-            exchange.sendResponseHeaders(200, 3)
-            exchange.responseBody.use { it.write("abc".toByteArray()) }
-        }
-        StreamProxy(host, host, client, "$base/movie.mp4", title = "Movie", subtitle = "$base/missing").use {
-            val missing = URL(requireNotNull(it.subtitleUrl)).openConnection() as java.net.HttpURLConnection
-            assertEquals(404, missing.responseCode)
-            assertEquals("abc", URL(it.url).readText())
-        }
-        StreamProxy(host, host, client, "$base/movie.mp4", title = "Movie", subtitle = "file:///test").use {
-            assertNull(it.subtitleUrl)
-        }
-    }
-
-
     @Test fun stoppingWhileBufferingClosesTheUpstreamSocket() {
         java.net.ServerSocket(0, 1, host).use { origin ->
             origin.soTimeout = 3000
@@ -349,16 +296,14 @@ class CastingTest {
             exchange.close()
         }
         StreamProxy(host, host, client, "$base/video.mp4").use { proxy ->
-            renderer.play(proxy.url, proxy.mime, title, proxy.features, "$base/video.srt")
+            renderer.play(proxy.url, proxy.mime, title, proxy.features)
         }
         assertTrue(requests[4].contains("http-get:*:video/mp4:DLNA.ORG_OP=01;"))
-        val parser = DocumentBuilderFactory.newInstance().apply { isNamespaceAware = true }.newDocumentBuilder()
+        val parser = DocumentBuilderFactory.newInstance().newDocumentBuilder()
         val envelope = parser.parse(requests.last { "<CurrentURIMetaData>" in it }.byteInputStream())
         val metadata = envelope.getElementsByTagName("CurrentURIMetaData").item(0).textContent
         val didl = parser.parse(metadata.byteInputStream())
         assertEquals(title, didl.getElementsByTagName("dc:title").item(0).textContent)
-        val resource = didl.getElementsByTagName("res").item(0) as org.w3c.dom.Element
-        assertEquals("$base/video.srt", resource.getAttributeNS("http://www.pv.com/pvns/", "subtitleFileUri"))
-        assertEquals("SRT", resource.getAttributeNS("http://www.pv.com/pvns/", "subtitleFileType"))
+        assertEquals(1, didl.getElementsByTagName("res").length)
     }
 }

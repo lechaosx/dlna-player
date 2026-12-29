@@ -16,7 +16,6 @@ import java.util.logging.Logger
 import okhttp3.Call
 import okhttp3.EventListener
 import okhttp3.Headers
-import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response as HttpResponse
@@ -48,7 +47,6 @@ class StreamProxy(
     source: String,
     type: String? = null,
     title: String? = null,
-    subtitle: String? = null,
 ) : NanoHTTPD(local.hostAddress, 0), AutoCloseable {
     // OkHttp's dispatcher stops tracking blocking calls once headers arrive, before the body is read.
     private val active = ConcurrentHashMap.newKeySet<Call>()
@@ -84,16 +82,12 @@ class StreamProxy(
     val title = supplied ?: headers?.get("Content-Disposition")?.let(::filename)?.let(::fileTitle)
         ?: leaf.takeIf { extension in formats }?.let(::fileTitle) ?: "Video"
     private val path = "/${UUID.randomUUID()}/video.${formats.entries.first { it.value == mime }.key}"
-    private val subtitlePath = path.substringBeforeLast('.') + ".srt"
-    private val track = subtitle?.toHttpUrlOrNull()
-    private val captions by lazy { track?.let { mediaClient.fetchSubtitle(it) } }
 
     init {
         start()
     }
 
     val url = "http://${local.hostAddress}:$listeningPort$path"
-    val subtitleUrl = track?.let { "http://${local.hostAddress}:$listeningPort$subtitlePath" }
 
     private fun fileTitle(filename: String): String? {
         val name = filename.substringAfterLast('/').substringAfterLast('\\').substringBeforeLast('.')
@@ -110,17 +104,9 @@ class StreamProxy(
     }
 
     override fun serve(session: IHTTPSession): Response {
-        fun missing() = newFixedLengthResponse(Status.NOT_FOUND, MIME_PLAINTEXT, "")
-        if (session.remoteIpAddress != tv.hostAddress || session.method !in listOf(Method.HEAD, Method.GET)) {
-            return missing()
-        }
-        if (session.uri == subtitlePath) {
-            val data = captions ?: return missing()
-            val body = if (session.method == Method.HEAD) byteArrayOf().inputStream() else data.inputStream()
-            return newFixedLengthResponse(Status.OK, "text/srt", body, data.size.toLong())
-                .apply { closeConnection(true) }
-        }
-        if (session.uri != path) return missing()
+        if (session.remoteIpAddress != tv.hostAddress || session.uri != path ||
+            session.method !in listOf(Method.HEAD, Method.GET)
+        ) return newFixedLengthResponse(Status.NOT_FOUND, MIME_PLAINTEXT, "")
 
         val request = upstream.newBuilder().method(session.method.name, null)
         session.headers["range"]?.let { request.header("Range", it) }
