@@ -19,6 +19,8 @@ class CastingTest {
     private val server = HttpServer.create(InetSocketAddress(host, 0), 0).apply { start() }
     private val base = "http://127.0.0.1:${server.address.port}"
     private val client = OkHttpClient()
+    private val transport = DlnaRenderer.Service("urn:schemas-upnp-org:service:AVTransport:1",
+        okhttp3.Request.Builder().url("$base/transport").build().url)
 
     @After fun shutdown() = server.stop(0)
 
@@ -216,6 +218,111 @@ class CastingTest {
         }
     }
 
+    @Test fun tracksPlaybackTimeAndTvVolume() = runTest {
+        server.createContext("/device.xml") { exchange ->
+            val xml = """
+                <root><service>
+                    <serviceType>urn:schemas-upnp-org:service:AVTransport:1</serviceType>
+                    <controlURL>transport</controlURL>
+                </service><service>
+                    <serviceType>urn:schemas-upnp-org:service:RenderingControl:2</serviceType>
+                    <controlURL>sound</controlURL>
+                </service></root>
+            """.trimIndent().toByteArray()
+            exchange.sendResponseHeaders(200, xml.size.toLong())
+            exchange.responseBody.use { it.write(xml) }
+        }
+        val actions = mutableListOf<String>()
+        val requests = mutableListOf<String>()
+        val states = listOf("PLAYING", "PAUSED_PLAYBACK", "PLAYING", "PLAYING", "STOPPED").iterator()
+        server.createContext("/transport") { exchange ->
+            val action = exchange.requestHeaders.getFirst("SOAPAction").substringAfter('#').trim('"')
+            actions += action
+            if (action == "Seek") requests += exchange.requestBody.bufferedReader().readText()
+            val body = when (action) {
+                "GetTransportInfo" -> "<CurrentTransportState>${states.next()}</CurrentTransportState>"
+                "GetPositionInfo" -> "<RelTime>00:05:12.250</RelTime><TrackDuration>1:23:45</TrackDuration>"
+                else -> ""
+            }
+            val xml = "<Envelope>$body</Envelope>".toByteArray()
+            exchange.sendResponseHeaders(200, xml.size.toLong())
+            exchange.responseBody.use { it.write(xml) }
+        }
+        // The remote lowers the volume between a status poll and two volume-up presses.
+        val volumes = listOf(60, 0, 2, 606).iterator()
+        server.createContext("/sound") { exchange ->
+            actions += exchange.requestHeaders.getFirst("SOAPAction").trim('"')
+            requests += exchange.requestBody.bufferedReader().readText()
+            val volume = if (actions.last().endsWith("#GetVolume")) volumes.next() else 0
+            val xml = if (volume == 606) "<Envelope><errorCode>606</errorCode></Envelope>".toByteArray()
+                else "<Envelope><CurrentVolume>$volume</CurrentVolume></Envelope>".toByteArray()
+            exchange.sendResponseHeaders(if (volume == 606) 500 else 200, xml.size.toLong())
+            exchange.responseBody.use { it.write(xml) }
+        }
+        val tv = requireNotNull(rendererFrom("location: $base/device.xml", host, client))
+        val controls = Channel<DlnaRenderer.Command>(Channel.BUFFERED)
+        val observed = mutableListOf<Int?>()
+        assertTrue(tv.monitor(controls) {
+            assertEquals(DlnaRenderer.Position(312250, 5025000), it.position)
+            observed += it.volume
+            when (observed.size) {
+                1 -> {
+                    controls.trySend(DlnaRenderer.Command.Seek(3602500))
+                    repeat(2) { controls.trySend(DlnaRenderer.Command.Volume(1, relative = true)) }
+                }
+                2 -> {
+                    controls.trySend(DlnaRenderer.Command.Seek(Long.MAX_VALUE))
+                    controls.trySend(DlnaRenderer.Command.Volume(123))
+                }
+            }
+        })
+        assertTrue(requests.any { "<Channel>Master</Channel><DesiredVolume>2</DesiredVolume>" in it })
+        assertEquals(listOf(60, 2, null, null), observed)
+        assertEquals(4, actions.count { it == "urn:schemas-upnp-org:service:RenderingControl:2#GetVolume" })
+        assertTrue(requests.any { "<Unit>REL_TIME</Unit><Target>01:00:02</Target>" in it })
+        assertTrue(requests.any { "<Target>01:23:45</Target>" in it })
+        assertTrue(requests.any { "<DesiredVolume>100</DesiredVolume>" in it })
+    }
+
+    @Test fun cancellationDuringPollingSkipsRemainingQueriesAndStatus() = runTest {
+        val tv = DlnaRenderer("LG", "lg", host, client, transport, transport)
+        val observed = mutableListOf<DlnaRenderer.Status>()
+        val monitor = launch { tv.monitor { observed += it } }
+        val actions = mutableListOf<String>()
+        server.createContext("/transport") { exchange ->
+            val action = exchange.requestHeaders.getFirst("SOAPAction").substringAfter('#').trim('"')
+            actions += action
+            if (action == "GetPositionInfo") monitor.cancel()
+            val xml = "<Envelope><CurrentTransportState>PLAYING</CurrentTransportState></Envelope>".toByteArray()
+            exchange.sendResponseHeaders(200, xml.size.toLong())
+            exchange.responseBody.use { it.write(xml) }
+        }
+        monitor.join()
+        assertEquals(listOf("GetTransportInfo", "GetPositionInfo"), actions)
+        assertTrue(observed.isEmpty())
+    }
+
+    @Test fun slowPositionQueryLeavesPlaybackRunningWithoutSeeking() = runTest {
+        var playing = true
+        server.createContext("/transport") { exchange ->
+            val response = if (exchange.requestHeaders.getFirst("SOAPAction").endsWith("#GetPositionInfo\"")) {
+                Thread.sleep(1500)
+                "<RelTime>00:05:12</RelTime><TrackDuration>1:23:45</TrackDuration>"
+            } else {
+                val state = if (playing) "PLAYING" else "STOPPED"
+                playing = false
+                "<CurrentTransportState>$state</CurrentTransportState>"
+            }
+            val xml = "<Envelope>$response</Envelope>".toByteArray()
+            exchange.sendResponseHeaders(200, xml.size.toLong())
+            exchange.responseBody.use { it.write(xml) }
+        }
+        val tv = DlnaRenderer("LG", "lg", host, client, transport)
+        val observed = mutableListOf<DlnaRenderer.Status>()
+        assertTrue(tv.monitor { observed += it })
+        assertEquals(listOf(DlnaRenderer.Status("PLAYING", null, null)), observed)
+    }
+
     @Test fun controlsTheCurrentVideoWithoutReloadingIt() = runTest {
         val actions = mutableListOf<String>()
         val states = listOf("PLAYING", "PAUSED_PLAYBACK", "PLAYING", "STOPPED").iterator()
@@ -229,18 +336,17 @@ class CastingTest {
             exchange.sendResponseHeaders(200, body.size.toLong())
             exchange.responseBody.use { it.write(body) }
         }
-        val tv = DlnaRenderer("LG", "lg", host, client, "urn:schemas-upnp-org:service:AVTransport:1",
-            okhttp3.Request.Builder().url("$base/transport").build().url)
+        val tv = DlnaRenderer("LG", "lg", host, client, transport)
         val commands = Channel<DlnaRenderer.Command>(Channel.CONFLATED)
         val observed = mutableListOf<String>()
         assertTrue(tv.monitor(commands) { state ->
-            observed += state
+            observed += state.state
             when (observed.size) {
                 1 -> commands.trySend(DlnaRenderer.Command.PAUSE)
                 2 -> commands.trySend(DlnaRenderer.Command.PLAY)
             }
         })
-        assertEquals(listOf("GetTransportInfo", "Pause", "GetTransportInfo", "Play", "GetTransportInfo", "GetTransportInfo"), actions)
+        assertEquals(listOf("GetTransportInfo", "Pause", "GetTransportInfo", "Play", "GetTransportInfo", "GetTransportInfo"), actions.filterNot { it == "GetPositionInfo" })
         assertTrue(playRequest.contains("<Speed>1</Speed>"))
         assertEquals(listOf("PLAYING", "PAUSED_PLAYBACK", "PLAYING"), observed)
     }
@@ -249,10 +355,13 @@ class CastingTest {
         var polls = 0
         var rejected = 0
         server.createContext("/transport") { exchange ->
-            val pause = exchange.requestHeaders.getFirst("SOAPAction").endsWith("#Pause\"")
+            val action = exchange.requestHeaders.getFirst("SOAPAction")
+            val pause = action.endsWith("#Pause\"")
             val body = if (pause) {
                 rejected++
                 "<Envelope><errorCode>701</errorCode></Envelope>"
+            } else if (action.endsWith("#GetPositionInfo\"")) {
+                "<Envelope/>"
             } else {
                 val state = if (++polls <= 4) "PLAYING" else "STOPPED"
                 "<Envelope><CurrentTransportState>$state</CurrentTransportState></Envelope>"
@@ -260,8 +369,7 @@ class CastingTest {
             exchange.sendResponseHeaders(if (pause) 500 else 200, body.length.toLong())
             exchange.responseBody.use { it.write(body.toByteArray()) }
         }
-        val tv = DlnaRenderer("LG", "lg", host, client, "urn:schemas-upnp-org:service:AVTransport:1",
-            okhttp3.Request.Builder().url("$base/transport").build().url)
+        val tv = DlnaRenderer("LG", "lg", host, client, transport)
         val commands = Channel<DlnaRenderer.Command>(Channel.CONFLATED)
         launch {
             delay(2000)
@@ -271,7 +379,7 @@ class CastingTest {
             }
         }
         val observed = mutableListOf<String>()
-        assertTrue(tv.monitor(commands) { observed += it })
+        assertTrue(tv.monitor(commands) { observed += it.state })
         assertEquals(3, rejected)
         assertEquals(List(4) { "PLAYING" }, observed)
     }
@@ -279,7 +387,8 @@ class CastingTest {
     @Test fun reportsTransportErrorsEvenWhenTheTvReturnsStopped() = runTest {
         var poll = 0
         server.createContext("/transport") { exchange ->
-            val state = if (++poll == 1) "PLAYING" else "STOPPED"
+            val state = if (!exchange.requestHeaders.getFirst("SOAPAction").endsWith("#GetTransportInfo\"")) ""
+                else if (++poll == 1) "PLAYING" else "STOPPED"
             val status = if (poll == 2) "ERROR_OCCURRED" else "OK"
             val body = """
                 <Envelope><CurrentTransportState>$state</CurrentTransportState>
@@ -288,8 +397,7 @@ class CastingTest {
             exchange.sendResponseHeaders(200, body.size.toLong())
             exchange.responseBody.use { it.write(body) }
         }
-        val tv = DlnaRenderer("LG", "lg", host, client, "urn:schemas-upnp-org:service:AVTransport:1",
-            okhttp3.Request.Builder().url("$base/transport").build().url)
+        val tv = DlnaRenderer("LG", "lg", host, client, transport)
         assertFalse(tv.monitor {})
     }
 
@@ -301,16 +409,16 @@ class CastingTest {
             addAll(listOf("PLAYING", "PAUSED_PLAYBACK", "UNAVAILABLE", "PLAYING", "STOPPED"))
         }.iterator()
         server.createContext("/transport") { exchange ->
-            val state = if (states.hasNext()) states.next() else "STOPPED"
+            val state = if (!exchange.requestHeaders.getFirst("SOAPAction").endsWith("#GetTransportInfo\"")) ""
+                else if (states.hasNext()) states.next() else "STOPPED"
             val body = "<Envelope><CurrentTransportState>$state</CurrentTransportState></Envelope>".toByteArray()
             exchange.responseHeaders.add("Connection", "close")
             exchange.sendResponseHeaders(if (state == "UNAVAILABLE") 503 else 200, body.size.toLong())
             exchange.responseBody.use { it.write(body) }
         }
-        val tv = DlnaRenderer("LG", "lg", host, client, "urn:schemas-upnp-org:service:AVTransport:1",
-            okhttp3.Request.Builder().url("$base/transport").build().url)
+        val tv = DlnaRenderer("LG", "lg", host, client, transport)
         val observed = mutableListOf<String>()
-        assertTrue(tv.monitor { observed += it })
+        assertTrue(tv.monitor { observed += it.state })
         assertEquals(listOf("PLAYING", "PAUSED_PLAYBACK", "PLAYING"), observed.takeLast(3))
         assertFalse(states.hasNext())
         assertFalse(tv.monitor { fail("Stopped TV reported as playing") })
@@ -331,8 +439,7 @@ class CastingTest {
             exchange.sendResponseHeaders(if (fault == null) 200 else 500, body.length.toLong())
             exchange.responseBody.use { it.write(body.toByteArray()) }
         }
-        val tv = DlnaRenderer("LG", "lg", host, client, "urn:schemas-upnp-org:service:AVTransport:1",
-            okhttp3.Request.Builder().url("$base/transport").build().url)
+        val tv = DlnaRenderer("LG", "lg", host, client, transport)
         tv.play("$base/video.mp4", "video/mp4")
         assertEquals(listOf("SetAVTransportURI", "Stop", "SetAVTransportURI", "Play"), actions)
         actions.clear()
@@ -353,8 +460,7 @@ class CastingTest {
             exchange.responseBody.use { it.write(response.toByteArray()) }
         }
         val shortTimeout = client.newBuilder().callTimeout(100, java.util.concurrent.TimeUnit.MILLISECONDS).build()
-        val tv = DlnaRenderer("LG", "lg", host, shortTimeout, "urn:schemas-upnp-org:service:AVTransport:1",
-            okhttp3.Request.Builder().url("$base/transport").build().url)
+        val tv = DlnaRenderer("LG", "lg", host, shortTimeout, transport)
         tv.play("$base/video.mp4", "video/mp4")
         assertThrows(java.io.IOException::class.java) { tv.state() }
     }

@@ -63,11 +63,11 @@ class PlaybackService : Service() {
     override fun onCreate() {
         super.onCreate()
         media = MediaSession(this, "DLNA")
-        media.setPlaybackToRemote(object : VolumeProvider(VOLUME_CONTROL_FIXED, 0, 0) {})
         media.setSessionActivity(showPlayback())
         media.setCallback(object : MediaSession.Callback() {
             override fun onPlay() { commands?.trySend(Command.PLAY) }
             override fun onPause() { commands?.trySend(Command.PAUSE) }
+            override fun onSeekTo(pos: Long) { commands?.trySend(Command.Seek(pos)) }
             override fun onStop() {
                 startService(Intent(this@PlaybackService, PlaybackService::class.java).setAction(STOP))
             }
@@ -101,37 +101,45 @@ class PlaybackService : Service() {
             .apply {
                 if (playing != null) {
                     setStyle(Notification.MediaStyle().setMediaSession(media.sessionToken).setShowActionsInCompactView(0, 1))
-                    addAction(if (paused) action(Command.PLAY.name, "Play", android.R.drawable.ic_media_play)
-                        else action(Command.PAUSE.name, "Pause", android.R.drawable.ic_media_pause))
+                    addAction(if (paused) action("play", "Play", android.R.drawable.ic_media_play)
+                        else action("pause", "Pause", android.R.drawable.ic_media_pause))
                 }
             }
             .addAction(action(STOP, "Stop", R.drawable.stop))
             .build()
     }
 
-    private fun updateMedia(playing: Playback.Playing, state: Int) {
+    private fun updateMedia(playing: Playback.Playing, state: Int, position: DlnaRenderer.Position?, metadataChanged: Boolean) {
         val paused = state == PlaybackState.STATE_PAUSED
         val toggle = if (paused) PlaybackState.ACTION_PLAY else PlaybackState.ACTION_PAUSE
-        media.setMetadata(MediaMetadata.Builder()
-            .putString(MediaMetadata.METADATA_KEY_TITLE, playing.title)
-            .putString(MediaMetadata.METADATA_KEY_ARTIST, playing.description)
-            .build())
+        val seek = if (position != null) PlaybackState.ACTION_SEEK_TO else 0L
+        if (metadataChanged) {
+            media.setMetadata(MediaMetadata.Builder()
+                .putString(MediaMetadata.METADATA_KEY_TITLE, playing.title)
+                .putString(MediaMetadata.METADATA_KEY_ARTIST, playing.description)
+                .apply { position?.let { putLong(MediaMetadata.METADATA_KEY_DURATION, it.duration) } }
+                .build())
+        }
         media.setPlaybackState(PlaybackState.Builder()
-            .setState(state, PlaybackState.PLAYBACK_POSITION_UNKNOWN, if (paused) 0f else 1f)
-            .setActions(toggle or PlaybackState.ACTION_PLAY_PAUSE or PlaybackState.ACTION_STOP)
+            .setState(state, position?.millis ?: PlaybackState.PLAYBACK_POSITION_UNKNOWN,
+                if (state == PlaybackState.STATE_PLAYING) 1f else 0f)
+            .setActions(toggle or PlaybackState.ACTION_PLAY_PAUSE or PlaybackState.ACTION_STOP or seek)
             .addCustomAction(STOP, "Stop", R.drawable.stop)
             .build())
-        media.isActive = true
-        startForeground(1, notification(playing, paused))
+        if (status.value != playing) {
+            status.value = playing
+            media.isActive = true
+            startForeground(1, notification(playing, paused))
+        }
     }
 
     override fun onStartCommand(intent: Intent, flags: Int, startId: Int): Int {
-        if (intent.action == Command.PLAY.name || intent.action == Command.PAUSE.name) {
-            commands?.trySend(Command.valueOf(intent.action!!)) ?: stopSelf(startId)
+        if (intent.action == "play" || intent.action == "pause") {
+            commands?.trySend(if (intent.action == "play") Command.PLAY else Command.PAUSE) ?: stopSelf(startId)
             return START_NOT_STICKY
         }
         val previous = session
-        val controls = Channel<Command>(Channel.CONFLATED)
+        val controls = Channel<Command>(Channel.BUFFERED)
         commands = controls
         val stopping = intent.action == STOP
         if (!stopping) {
@@ -207,7 +215,24 @@ class PlaybackService : Service() {
             currentCoroutineContext().ensureActive()
             try {
                 tv.play(proxy.url, proxy.mime, proxy.title, proxy.features)
-                val finished = tv.monitor(controls) { state ->
+                val fixed = object : VolumeProvider(VOLUME_CONTROL_FIXED, 0, 0) {}
+                media.setPlaybackToRemote(fixed)
+                var provider: VolumeProvider? = null
+                var duration: Long? = null
+                val finished = tv.monitor(controls) { (state, position, volume) ->
+                    if (volume == null && provider != null) {
+                        media.setPlaybackToRemote(fixed)
+                        provider = null
+                    } else if (volume != null && provider == null) {
+                        provider = object : VolumeProvider(VOLUME_CONTROL_ABSOLUTE, 100, volume) {
+                            override fun onSetVolumeTo(value: Int) { controls.trySend(Command.Volume(value)) }
+                            override fun onAdjustVolume(direction: Int) {
+                                if (direction == 1 || direction == -1) controls.trySend(Command.Volume(direction, relative = true))
+                            }
+                        }.also { media.setPlaybackToRemote(it) }
+                    } else if (volume != null && volume != provider?.currentVolume) {
+                        provider?.currentVolume = volume
+                    }
                     val source = proxy.sourceState()
                     val description = when {
                         state == "PAUSED_PLAYBACK" -> "Paused on ${tv.name}"
@@ -217,14 +242,12 @@ class PlaybackService : Service() {
                         else -> "Buffering on ${tv.name}"
                     }
                     val playing = Playback.Playing(proxy.title, description)
-                    if (status.value != playing) {
-                        status.value = playing
-                        updateMedia(playing, when {
-                            state == "PAUSED_PLAYBACK" -> PlaybackState.STATE_PAUSED
-                            state == "PLAYING" && source == StreamProxy.Source.READY -> PlaybackState.STATE_PLAYING
-                            else -> PlaybackState.STATE_BUFFERING
-                        })
-                    }
+                    updateMedia(playing, when {
+                        state == "PAUSED_PLAYBACK" -> PlaybackState.STATE_PAUSED
+                        state == "PLAYING" && source == StreamProxy.Source.READY -> PlaybackState.STATE_PLAYING
+                        else -> PlaybackState.STATE_BUFFERING
+                    }, position, status.value != playing || duration != position?.duration)
+                    duration = position?.duration
                 }
                 return when {
                     proxy.sourceState() == StreamProxy.Source.FAILED -> Playback.Failure("Video source unavailable")

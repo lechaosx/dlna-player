@@ -1,10 +1,13 @@
 package io.github.lechaosx.dlna
 
 import java.io.IOException
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.channels.Channel
 import java.net.InetAddress
+import java.util.Locale
 import java.util.concurrent.TimeUnit
+import kotlin.coroutines.coroutineContext
 import javax.xml.parsers.DocumentBuilderFactory
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
@@ -17,6 +20,14 @@ import org.xml.sax.SAXException
 
 internal class RendererFault(val code: Int?) : IOException("HTTP 500")
 
+private val time = Regex("""(\d{1,6}):([0-5]\d):([0-5]\d)(?:\.(\d+))?""")
+
+private fun String.milliseconds(): Long? {
+    val (hours, minutes, seconds, fraction) = time.matchEntire(this)?.destructured ?: return null
+    return ((hours.toLong() * 60 + minutes.toInt()) * 60 + seconds.toInt()) * 1000 +
+        fraction.take(3).padEnd(3, '0').toInt()
+}
+
 private fun Element.value(tag: String) = getElementsByTagNameNS("*", tag).item(0)?.textContent?.trim()
 
 private fun String.xmlText() = replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
@@ -25,9 +36,9 @@ private fun OkHttpClient.xml(request: Request): Element =
     newCall(request).execute().use { response ->
         if (!response.isSuccessful && response.code != 500) throw IOException("HTTP ${response.code}")
         val source = response.body.source()
-        require(!source.request(512 * 1024L))
+        if (source.request(512 * 1024L)) throw IOException("Oversized renderer response")
         val xml = source.readUtf8()
-        require("<!DOCTYPE" !in xml)
+        if ("<!DOCTYPE" in xml) throw IOException("Invalid renderer response")
         val root = try {
             DocumentBuilderFactory.newInstance().apply { isNamespaceAware = true }
                 .newDocumentBuilder().parse(xml.byteInputStream()).documentElement
@@ -47,16 +58,19 @@ fun rendererFrom(reply: String, host: InetAddress, client: OkHttpClient): DlnaRe
     val root = client.xml(Request.Builder().url(location).build())
     val base = root.value("URLBase")?.toHttpUrlOrNull() ?: location
     val services = root.getElementsByTagNameNS("*", "service")
-    for (index in 0 until services.length) {
-        val service = services.item(index) as Element
-        val type = service.value("serviceType") ?: continue
-        if (!type.matches(Regex("urn:schemas-upnp-org:service:AVTransport:[0-9]+"))) continue
-        val endpoint = base.resolve(service.value("controlURL") ?: continue) ?: continue
-        if (endpoint.host != host.hostAddress) continue
-        return DlnaRenderer(root.value("friendlyName") ?: location.host, root.value("UDN") ?: location.host,
-            host, client, type, endpoint)
+    fun find(name: String): DlnaRenderer.Service? {
+        val pattern = Regex("urn:schemas-upnp-org:service:$name:[0-9]+")
+        for (index in 0 until services.length) {
+            val service = services.item(index) as Element
+            val type = service.value("serviceType") ?: continue
+            if (!type.matches(pattern)) continue
+            val endpoint = base.resolve(service.value("controlURL") ?: continue) ?: continue
+            if (endpoint.host == host.hostAddress) return DlnaRenderer.Service(type, endpoint)
+        }
+        return null
     }
-    return null
+    return DlnaRenderer(root.value("friendlyName") ?: location.host, root.value("UDN") ?: location.host,
+        host, client, find("AVTransport") ?: return null, find("RenderingControl"))
 }
 
 class DlnaRenderer(
@@ -64,16 +78,21 @@ class DlnaRenderer(
     val id: String,
     val address: InetAddress,
     private val client: OkHttpClient,
-    private val type: String,
-    private val endpoint: HttpUrl,
+    private val transport: Service,
+    private val rendering: Service? = null,
 ) {
+    data class Service(val type: String, val endpoint: HttpUrl)
+
+    private val telemetry = client.newBuilder().callTimeout(1, TimeUnit.SECONDS).build()
+
     // The TV can buffer a stream before acknowledging a transport change.
     private val startup = client.newBuilder()
         .callTimeout(60, TimeUnit.SECONDS)
         .readTimeout(60, TimeUnit.SECONDS)
         .build()
 
-    private fun OkHttpClient.command(action: String, arguments: String = ""): Element {
+    private fun OkHttpClient.command(action: String, arguments: String = "", service: Service = transport): Element {
+        val (type, endpoint) = service
         val envelope = """
             <s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"
                 s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">
@@ -116,23 +135,78 @@ class DlnaRenderer(
         return info.value("CurrentTransportState")
     }
 
-    enum class Command { PLAY, PAUSE }
+    sealed interface Command {
+        data object PLAY : Command
+        data object PAUSE : Command
+        data class Seek(val millis: Long) : Command
+        data class Volume(val level: Int, val relative: Boolean = false) : Command
+    }
 
-    suspend fun monitor(commands: Channel<Command> = Channel(Channel.CONFLATED), onState: (String) -> Unit): Boolean {
+    data class Position(val millis: Long, val duration: Long)
+    data class Status(val state: String, val position: Position?, val volume: Int?)
+
+    private fun position(): Position? {
+        val info = telemetry.command("GetPositionInfo")
+        val duration = info.value("TrackDuration")?.milliseconds()?.takeIf { it > 0 } ?: return null
+        val elapsed = info.value("RelTime")?.milliseconds() ?: return null
+        return Position(elapsed.coerceAtMost(duration), duration)
+    }
+
+    private fun seek(millis: Long) {
+        val seconds = millis / 1000
+        val target = String.format(Locale.ROOT, "%02d:%02d:%02d", seconds / 3600, seconds / 60 % 60, seconds % 60)
+        client.command("Seek", "<Unit>REL_TIME</Unit><Target>$target</Target>")
+    }
+
+    suspend fun monitor(commands: Channel<Command> = Channel(Channel.BUFFERED), onState: (Status) -> Unit): Boolean {
         var playing = false
         var attempts = 0
         var errors = 0
-        while (playing || attempts++ < 60) {
-            val command = withTimeoutOrNull(if (playing) 5000L else 1500L) { commands.receive() }
-            try {
-                when (command) {
-                    Command.PLAY -> client.command("Play", "<Speed>1</Speed>")
-                    Command.PAUSE -> client.command("Pause")
-                    null -> Unit
-                }
-            } catch (_: IOException) {
-                // A TV can reject a command or lose its reply while playback continues.
+        var position: Position? = null
+        var volume: Int? = null
+        var sound = rendering
+        val master = "<Channel>Master</Channel>"
+        fun readVolume(): Int? {
+            val service = sound ?: return null
+            return try {
+                telemetry.command("GetVolume", master, service)
+                    .value("CurrentVolume")?.toIntOrNull()?.takeIf { it in 0..100 }
+            } catch (e: IOException) {
+                if (e is RendererFault && e.code in listOf(401, 606)) sound = null
+                null
             }
+        }
+        while (playing || attempts++ < 60) {
+            var command = withTimeoutOrNull(if (playing) 5000L else 1500L) { commands.receive() }
+            var targetVolume: Int? = null
+            while (command != null) {
+                coroutineContext.ensureActive()
+                try {
+                    when (command) {
+                        Command.PLAY -> client.command("Play", "<Speed>1</Speed>")
+                        Command.PAUSE -> client.command("Pause")
+                        is Command.Seek -> if (position != null) seek(command.millis.coerceIn(0, position.duration))
+                        is Command.Volume -> if (volume != null) {
+                            if (command.relative && targetVolume == null) volume = readVolume()
+                            val base = if (command.relative) targetVolume ?: volume else 0
+                            if (base != null) targetVolume = (base + command.level).coerceIn(0, 100)
+                        }
+                    }
+                } catch (_: IOException) {
+                    // A TV can reject a command or lose its reply while playback continues.
+                }
+                command = commands.tryReceive().getOrNull()
+            }
+            val service = sound
+            if (service != null && targetVolume != null) {
+                coroutineContext.ensureActive()
+                try {
+                    client.command("SetVolume", "$master<DesiredVolume>$targetVolume</DesiredVolume>", service)
+                } catch (_: IOException) {
+                    // Read back the actual volume below.
+                }
+            }
+            coroutineContext.ensureActive()
             val current = try {
                 state().also { errors = 0 }
             } catch (e: IOException) {
@@ -141,16 +215,23 @@ class DlnaRenderer(
             }
             when (current) {
                 "ERROR_OCCURRED" -> return false
-                "TRANSITIONING", "LG_TRANSITIONING", "PAUSED_PLAYBACK" -> {
-                    attempts = 0
-                    onState(current)
+                "TRANSITIONING", "LG_TRANSITIONING" -> attempts = 0
+                "PLAYING", "PAUSED_PLAYBACK" -> {
+                    if (current == "PLAYING") playing = true else attempts = 0
+                    coroutineContext.ensureActive()
+                    try {
+                        position = position()
+                    } catch (_: IOException) {
+                        position = null
+                    }
+                    coroutineContext.ensureActive()
+                    volume = readVolume()
                 }
-                "PLAYING" -> {
-                    playing = true
-                    onState(current)
-                }
-                "STOPPED", "NO_MEDIA_PRESENT" -> if (playing) return true
+                "STOPPED", "NO_MEDIA_PRESENT" -> if (playing) return true else continue
+                else -> continue
             }
+            coroutineContext.ensureActive()
+            onState(Status(current, position, volume))
         }
         return false
     }
