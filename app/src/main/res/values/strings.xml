@@ -1,7 +1,7 @@
 <resources>
     <string name="app_name">DLNA Player</string>
     <string name="choose_tv">Choose a TV</string>
-    <string name="test_connection">Test your connection</string>
+    <string name="test_connection">Test connection</string>
     <string name="pick_test_tv">Tap a TV to play a one-minute test clip.</string>
     <string name="pick_video_tv">Tap a TV to play your video.</string>
     <string name="external_player_hint">Choose <b>DLNA Player</b> as the external player in your video app.</string>

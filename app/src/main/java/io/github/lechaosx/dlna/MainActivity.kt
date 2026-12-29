@@ -3,6 +3,7 @@ package io.github.lechaosx.dlna
 import android.Manifest.permission.ACCESS_LOCAL_NETWORK
 import android.Manifest.permission.POST_NOTIFICATIONS
 import android.animation.ValueAnimator
+import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.Intent
 import android.content.pm.PackageManager.PERMISSION_GRANTED
@@ -26,6 +27,8 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.SeekBar
 import android.widget.TextView
+import android.window.OnBackInvokedCallback
+import android.window.OnBackInvokedDispatcher
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.delay
@@ -53,7 +56,9 @@ class MainActivity : Activity() {
 
 class PlaybackActivity : Activity() {
     private val scope = MainScope()
-    private var observing = false
+    private var observer: Job? = null
+    private var inTestPicker = false
+    private var testBack: OnBackInvokedCallback? = null
     private var updateControls: ((Playback.Playing) -> Unit)? = null
     private var ticker: Job? = null
     private var started = false
@@ -64,7 +69,7 @@ class PlaybackActivity : Activity() {
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
-        outState.putBoolean("observing", observing)
+        outState.putBoolean("observing", observer != null)
         super.onSaveInstanceState(outState)
     }
 
@@ -77,15 +82,32 @@ class PlaybackActivity : Activity() {
     private fun open() {
         if (intent.action == Intent.ACTION_MAIN || intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0) {
             when (PlaybackService.playback.value) {
-                Playback.Finished, is Playback.Failure -> {
-                    setIntent(Intent().putExtra(Intent.EXTRA_TITLE, "TV connection test"))
-                    requestCast()
-                }
+                Playback.Finished, is Playback.Failure -> showHome()
                 else -> observe()
             }
             return
         }
         requestCast()
+    }
+
+    private fun showHome() {
+        observer?.cancel()
+        observer = null
+        setIntent(Intent(Intent.ACTION_MAIN))
+        render(null)
+    }
+
+    private fun leaveTestPicker() {
+        val state = PlaybackService.playback.value
+        if (state is Playback.Searching && state.test || state is Playback.Pick && state.test) stopCasting()
+        showHome()
+    }
+
+    // Android 12 and earlier lack OnBackInvokedDispatcher.
+    @SuppressLint("GestureBackNavigation")
+    @Suppress("DEPRECATION", "OVERRIDE_DEPRECATION")
+    override fun onBackPressed() {
+        if (inTestPicker) leaveTestPicker() else super.onBackPressed()
     }
 
     private fun requestCast() {
@@ -103,7 +125,7 @@ class PlaybackActivity : Activity() {
     override fun onRequestPermissionsResult(code: Int, permissions: Array<out String>, results: IntArray) {
         super.onRequestPermissionsResult(code, permissions, results)
         if (Build.VERSION.SDK_INT >= 37 && checkSelfPermission(ACCESS_LOCAL_NETWORK) != PERMISSION_GRANTED) {
-            render(Playback.Failure("Allow local network access to find your TV", landing = intent.data == null))
+            render(Playback.Failure("Allow local network access to find your TV"))
         } else {
             startCasting()
         }
@@ -115,9 +137,8 @@ class PlaybackActivity : Activity() {
     }
 
     private fun observe() {
-        if (observing) return
-        observing = true
-        scope.launch { PlaybackService.playback.collect(::render) }
+        if (observer != null) return
+        observer = scope.launch { PlaybackService.playback.collect(::render) }
     }
 
     private fun stopCasting() {
@@ -136,7 +157,7 @@ class PlaybackActivity : Activity() {
         super.onStop()
     }
 
-    private fun render(state: Playback) {
+    private fun render(state: Playback?) {
         ticker?.cancel()
         if (state is Playback.Playing) updateControls?.let { return it(state) }
         updateControls = null
@@ -179,16 +200,22 @@ class PlaybackActivity : Activity() {
                 setOnClickListener { click() }
             }, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { topMargin = space / 2 })
         }
-        val landing = when (state) {
+        inTestPicker = when (state) {
             is Playback.Searching -> state.test
             is Playback.Pick -> state.test
-            is Playback.Failure -> state.landing
+            is Playback.Failure -> (state.source ?: intent).data == null
             else -> false
+        }
+        if (Build.VERSION.SDK_INT >= 33) {
+            testBack?.let { onBackInvokedDispatcher.unregisterOnBackInvokedCallback(it) }
+            testBack = if (inTestPicker) OnBackInvokedCallback(::leaveTestPicker).also {
+                onBackInvokedDispatcher.registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT, it)
+            } else null
         }
         content.addView(ImageView(this).apply {
             setImageResource(R.drawable.tv)
-            if (landing) layoutParams = LinearLayout.LayoutParams(space * 5, space * 5)
-            val waiting = state is Playback.Searching && !landing || state is Playback.Starting
+            if (state == null) layoutParams = LinearLayout.LayoutParams(space * 5, space * 5)
+            val waiting = state is Playback.Searching || state is Playback.Starting
             if (waiting && ValueAnimator.areAnimatorsEnabled()) {
                 startAnimation(AlphaAnimation(1f, 0.3f).apply {
                     duration = 1100
@@ -197,37 +224,31 @@ class PlaybackActivity : Activity() {
                 })
             }
         })
-        if (landing) {
-            content.gravity = Gravity.CENTER_HORIZONTAL
-            val spacing = (resources.configuration.screenHeightDp * resources.displayMetrics.density / 7).toInt()
-            content.setPadding(space, spacing, space, space)
-            title(getString(R.string.app_name))
-            content.addView(TextView(this).apply {
-                setText(R.string.external_player_hint)
-                textSize = 17f
-                setTextColor(getColor(R.color.cream))
-                gravity = Gravity.CENTER
-                setLineSpacing(0f, 1.15f)
-                setPadding(0, 0, 0, spacing)
-            })
-            addDivider(content)
-            content.addView(TextView(this).apply {
-                setText(R.string.test_connection)
-                textSize = 22f
-                setTextColor(getColor(R.color.cream))
-                typeface = resources.getFont(R.font.big_shoulders_bold)
-                gravity = Gravity.CENTER
-                setPadding(0, space, 0, space / 2)
-                if (Build.VERSION.SDK_INT >= 28) isAccessibilityHeading = true
-            })
-        }
         when (state) {
-            is Playback.Searching -> if (landing) description("Searching for TVs…") else title("Searching for TVs…")
-            is Playback.Pick -> {
-                if (!landing) return showPicker(state, space)
-                description(getString(R.string.pick_test_tv))
-                addDevices(content, state, space)
+            null -> {
+                title(getString(R.string.app_name))
+                content.addView(TextView(this).apply {
+                    setText(R.string.external_player_hint)
+                    textSize = 17f
+                    setTextColor(getColor(R.color.cream))
+                    gravity = Gravity.CENTER
+                    setLineSpacing(0f, 1.15f)
+                })
+                content.addView(Button(this, null, android.R.attr.borderlessButtonStyle).apply {
+                    setText(R.string.test_connection)
+                    textSize = 16f
+                    isAllCaps = false
+                    setTextColor(getColor(R.color.teal))
+                    setCompoundDrawablesRelativeWithIntrinsicBounds(R.drawable.display, 0, 0, 0)
+                    compoundDrawablePadding = space / 2
+                    setOnClickListener {
+                        setIntent(Intent(Intent.ACTION_MAIN).putExtra(Intent.EXTRA_TITLE, "TV connection test"))
+                        requestCast()
+                    }
+                }, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { topMargin = space * 3 })
             }
+            is Playback.Searching -> title("Searching for TVs…")
+            is Playback.Pick -> return showPicker(state, space)
             is Playback.Starting -> title("Connecting to ${state.name}…")
             is Playback.Playing -> {
                 title(state.title)
@@ -235,7 +256,7 @@ class PlaybackActivity : Activity() {
                 updateControls?.invoke(state)
             }
             is Playback.Failure -> {
-                if (landing) description(state.message) else title(state.message)
+                title(state.message)
                 state.hint?.let(::description)
                 button("Retry") {
                     if (state.source == null) requestCast() else PlaybackService.start(this, state.source)
@@ -244,7 +265,7 @@ class PlaybackActivity : Activity() {
             Playback.Finished -> return finish()
         }
         if (state is Playback.Starting) button(getString(R.string.stop), ::stopCasting)
-        if (landing) showDeviceList(content) else setContentView(ScrollView(this).apply {
+        setContentView(ScrollView(this).apply {
             isFillViewport = true
             addView(content)
         })
@@ -374,7 +395,7 @@ class PlaybackActivity : Activity() {
             if (Build.VERSION.SDK_INT >= 28) isAccessibilityHeading = true
         })
         content.addView(TextView(this).apply {
-            setText(R.string.pick_video_tv)
+            setText(if (state.test) R.string.pick_test_tv else R.string.pick_video_tv)
             textSize = 17f
             setTextColor(getColor(R.color.teal))
             setPadding(0, 0, 0, space * 3 / 2)
@@ -422,7 +443,7 @@ class PlaybackActivity : Activity() {
     }
 
     override fun onDestroy() {
-        if (isFinishing && observing) {
+        if (isFinishing && observer != null) {
             val state = PlaybackService.playback.value
             if (state is Playback.Searching || state is Playback.Pick) stopCasting()
         }

@@ -40,7 +40,6 @@ sealed interface Playback {
         val message: String,
         val source: Intent? = null,
         val hint: String? = null,
-        val landing: Boolean = false,
     ) : Playback
     data object Finished : Playback
 }
@@ -248,7 +247,7 @@ class PlaybackService : Service() {
                 if (commands !== controls) return@withContext
                 commands = null
                 if (result is Playback.Failure) {
-                    status.value = result.copy(source = intent, landing = (status.value as? Playback.Searching)?.test == true)
+                    status.value = result.copy(source = intent)
                     val error = Notification.Builder(this@PlaybackService, "tv")
                         .setSmallIcon(R.drawable.tv)
                         .setContentTitle(getString(R.string.app_name))
