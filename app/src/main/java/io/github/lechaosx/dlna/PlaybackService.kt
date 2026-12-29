@@ -38,8 +38,14 @@ class PlaybackService : Service() {
             status.value = Playback.Searching
             val title = source.getCharSequenceExtra(Intent.EXTRA_TITLE)?.takeIf { it.isNotBlank() }
                 ?: source.getCharSequenceExtra("title")
+            val extras = source.extras
+            @Suppress("DEPRECATION")
+            val tracks = subtitleTracks { extras?.get(it) }
+            val keys = extras?.keySet()?.filter { it.matches(Regex("[a-zA-Z0-9._-]{1,48}")) }
+            Log.i("DLNA", "Subtitle tracks: ${tracks.size}, intent keys: $keys")
             context.startForegroundService(Intent(context, PlaybackService::class.java)
                 .putExtra(Intent.EXTRA_TITLE, title?.toString())
+                .putExtra("subtitle", tracks.firstOrNull())
                 .setDataAndType(source.data, source.type))
         }
 
@@ -121,10 +127,12 @@ class PlaybackService : Service() {
         status.value = Playback.Starting(tv.name)
         val client = OkHttpClient.Builder().readTimeout(0, TimeUnit.SECONDS).build()
         val title = intent.getStringExtra(Intent.EXTRA_TITLE)
-        StreamProxy(local, tv.address, client, requireNotNull(intent.dataString), intent.type, title).use { proxy ->
+        val subtitle = intent.getStringExtra("subtitle")
+        val source = requireNotNull(intent.dataString)
+        StreamProxy(local, tv.address, client, source, intent.type, title, subtitle).use { proxy ->
             currentCoroutineContext().ensureActive()
             try {
-                tv.play(proxy.url, proxy.mime, proxy.title, proxy.features)
+                tv.play(proxy.url, proxy.mime, proxy.title, proxy.features, proxy.subtitleUrl)
                 val started = tv.monitor {
                     val playing = Playback.Playing(tv.name, proxy.title)
                     status.value = playing
