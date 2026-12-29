@@ -64,7 +64,10 @@ class PlaybackActivity : Activity() {
     private fun open() {
         if (intent.action == Intent.ACTION_MAIN || intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0) {
             when (PlaybackService.playback.value) {
-                Playback.Finished, is Playback.Failure -> render(Playback.Home)
+                Playback.Finished, is Playback.Failure -> {
+                    setIntent(Intent().putExtra(Intent.EXTRA_TITLE, "TV connection test"))
+                    requestCast()
+                }
                 else -> observe()
             }
             return
@@ -160,19 +163,12 @@ class PlaybackActivity : Activity() {
             }
         })
         when (state) {
-            Playback.Home -> {
-                title(getString(R.string.app_name))
-                description("Choose DLNA Player when opening a video in another app.\n\nPlay a silent test clip to check your TV connection.")
-                button("Test TV") {
-                    setIntent(Intent().putExtra(Intent.EXTRA_TITLE, "TV connection test"))
-                    requestCast()
-                }
-            }
             Playback.Searching -> title("Searching for TVs…")
             is Playback.Pick -> {
                 title("Choose a TV")
+                description(if (state.test) "Tap a TV to play a silent test clip." else "Tap a TV to play your video.")
                 state.devices.forEachIndexed { index, name ->
-                    button(name) { PlaybackService.select(index) }
+                    button(name) { state.select(index) }
                 }
             }
             is Playback.Starting -> title("Connecting to ${state.name}…")
@@ -188,7 +184,9 @@ class PlaybackActivity : Activity() {
             }
             Playback.Finished -> return finish()
         }
-        if (state !is Playback.Failure && state != Playback.Home) button("Stop", ::stopCasting)
+        if (state !is Playback.Failure) {
+            button(if (state == Playback.Searching || state is Playback.Pick) "Cancel" else "Stop", ::stopCasting)
+        }
         setContentView(ScrollView(this).apply {
             isFillViewport = true
             addView(content)

@@ -26,9 +26,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import okhttp3.OkHttpClient
 
 sealed interface Playback {
-    data object Home : Playback
     data object Searching : Playback
-    data class Pick(val devices: List<String>) : Playback
+    data class Pick(val devices: List<String>, val test: Boolean, val select: (Int) -> Unit) : Playback
     data class Starting(val name: String) : Playback
     data class Playing(val title: String, val description: String) : Playback
     data class Failure(val message: String, val source: Intent? = null) : Playback
@@ -40,17 +39,12 @@ class PlaybackService : Service() {
         const val STOP = "stop"
         private val status = MutableStateFlow<Playback>(Playback.Finished)
         val playback = status.asStateFlow()
-        private var selection = CompletableDeferred<Int>()
 
         fun start(context: Context, source: Intent) {
             status.value = Playback.Searching
             context.startForegroundService(Intent(context, PlaybackService::class.java)
                 .putExtra(Intent.EXTRA_TITLE, source.getStringExtra(Intent.EXTRA_TITLE))
                 .setDataAndType(source.data, source.type))
-        }
-
-        fun select(index: Int) {
-            selection.complete(index)
         }
     }
 
@@ -229,17 +223,13 @@ class PlaybackService : Service() {
             ?.map { it.address }?.filterIsInstance<Inet4Address>()?.firstOrNull()
             ?: return Playback.Failure("Connect to your TV’s Wi-Fi network")
         val devices = discover(local, control)
-        val tv = when (devices.size) {
-            0 -> return Playback.Failure("No TV found")
-            1 -> devices.single()
-            else -> {
-                selection = CompletableDeferred()
-                connecting(Playback.Pick(devices.map { it.name }), "Choose a TV")
-                devices[selection.await()]
-            }
-        }
-        connecting(Playback.Starting(tv.name), "Connecting to ${tv.name}…")
+        if (devices.isEmpty()) return Playback.Failure("No TV found")
         val source = intent.dataString
+        val selection = CompletableDeferred<Int>()
+        val picker = Playback.Pick(devices.map { it.name }, test = source == null) { selection.complete(it) }
+        connecting(picker, "Choose a TV")
+        val tv = devices[selection.await()]
+        connecting(Playback.Starting(tv.name), "Connecting to ${tv.name}…")
         val client = if (source == null) testVideoClient(resources.openRawResource(R.raw.tv_test).use { it.readBytes() })
             else OkHttpClient.Builder().readTimeout(0, TimeUnit.SECONDS).build()
         val title = intent.getStringExtra(Intent.EXTRA_TITLE)
