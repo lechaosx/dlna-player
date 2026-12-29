@@ -170,7 +170,20 @@ class CastingTest {
             assertEquals("video/x-matroska", proxy.mime)
             assertTrue(proxy.url.endsWith(".mkv"))
             assertEquals("Video", proxy.title)
+            assertEquals("*", proxy.features)
             assertNull(URL(proxy.url).openConnection().getHeaderField("contentFeatures.dlna.org"))
+        }
+    }
+
+    @Test fun advertisesByteSeekingWithSuppliedTitleAndVideoType() {
+        server.createContext("/clip.mp4") { exchange ->
+            if (exchange.requestMethod == "HEAD") exchange.responseHeaders.add("Accept-Ranges", "bytes")
+            exchange.sendResponseHeaders(200, -1)
+            exchange.close()
+        }
+        StreamProxy(host, host, client, "$base/clip.mp4", "video/mp4", "Clip").use { proxy ->
+            assertTrue(proxy.features.startsWith("DLNA.ORG_OP=01;"))
+            assertEquals("Clip", proxy.title)
         }
     }
 

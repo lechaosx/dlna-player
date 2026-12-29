@@ -212,9 +212,10 @@ class PlaybackService : Service() {
         val client = OkHttpClient.Builder().readTimeout(0, TimeUnit.SECONDS).build()
         val title = intent.getStringExtra(Intent.EXTRA_TITLE)
         StreamProxy(local, tv.address, client, requireNotNull(intent.dataString), intent.type, title).use { proxy ->
+            val features = proxy.features
             currentCoroutineContext().ensureActive()
             try {
-                tv.play(proxy.url, proxy.mime, proxy.title, proxy.features)
+                tv.play(proxy.url, proxy.mime, proxy.title, features)
                 val fixed = object : VolumeProvider(VOLUME_CONTROL_FIXED, 0, 0) {}
                 media.setPlaybackToRemote(fixed)
                 var provider: VolumeProvider? = null

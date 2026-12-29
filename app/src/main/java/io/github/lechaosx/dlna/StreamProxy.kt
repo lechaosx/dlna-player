@@ -75,8 +75,8 @@ class StreamProxy(
     private val extension = leaf.substringAfterLast('.', "").lowercase()
     private val knownType = formats[extension] ?: type?.takeIf { it in formats.values }
     private val supplied = title?.cleanTitle()?.takeUnless { "://" in it || it.startsWith("magnet:", true) }
-    private val headers = if (knownType == null || supplied == null) probe() else null
-    val features = if (headers?.get("Accept-Ranges").equals("bytes", true)) BYTE_SEEK else "*"
+    private val headers by lazy { probe() }
+    val features get() = if (headers?.get("Accept-Ranges").equals("bytes", true)) BYTE_SEEK else "*"
     val mime = knownType ?: headers?.get("Content-Type")?.substringBefore(';')?.trim()?.lowercase()
         ?.takeIf { it in formats.values } ?: "video/mp4"
     val title = supplied ?: headers?.get("Content-Disposition")?.let(::filename)?.let(::fileTitle)
