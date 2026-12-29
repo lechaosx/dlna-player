@@ -1,0 +1,15 @@
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <item>
+        <vector android:width="272dp" android:height="120dp"
+            android:viewportWidth="272" android:viewportHeight="120">
+            <path android:strokeColor="@color/teal" android:strokeWidth="2.5"
+                android:strokeLineCap="round" android:strokeLineJoin="round"
+                android:pathData="M12,35H32Q37,35 37,40V80Q37,85 32,85H12Q7,85 7,80V40Q7,35 12,35Z M19,79H25 M51,60H70 M64,54L70,60L64,66 M202,60H221 M215,54L221,60L215,66" />
+            <path android:fillColor="@color/teal" android:pathData="M17,51L29,58L17,65Z" />
+        </vector>
+    </item>
+    <item android:gravity="center" android:width="120dp" android:height="120dp"
+        android:drawable="@drawable/tv" />
+    <item android:gravity="right|center_vertical" android:width="42dp" android:height="42dp"
+        android:drawable="@drawable/display" />
+</layer-list>

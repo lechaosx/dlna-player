@@ -103,7 +103,7 @@ class PlaybackActivity : Activity() {
     override fun onRequestPermissionsResult(code: Int, permissions: Array<out String>, results: IntArray) {
         super.onRequestPermissionsResult(code, permissions, results)
         if (Build.VERSION.SDK_INT >= 37 && checkSelfPermission(ACCESS_LOCAL_NETWORK) != PERMISSION_GRANTED) {
-            render(Playback.Failure("Allow local network access to find your TV"))
+            render(Playback.Failure("Allow local network access to find your TV", landing = intent.data == null))
         } else {
             startCasting()
         }
@@ -179,9 +179,15 @@ class PlaybackActivity : Activity() {
                 setOnClickListener { click() }
             }, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { topMargin = space / 2 })
         }
+        val landing = when (state) {
+            is Playback.Searching -> state.test
+            is Playback.Pick -> state.test
+            is Playback.Failure -> state.landing
+            else -> false
+        }
         content.addView(ImageView(this).apply {
-            setImageResource(R.drawable.tv)
-            val waiting = state == Playback.Searching || state is Playback.Starting
+            setImageResource(if (landing) R.drawable.video_route else R.drawable.tv)
+            val waiting = state is Playback.Searching && !landing || state is Playback.Starting
             if (waiting && ValueAnimator.areAnimatorsEnabled()) {
                 startAnimation(AlphaAnimation(1f, 0.3f).apply {
                     duration = 1100
@@ -190,9 +196,33 @@ class PlaybackActivity : Activity() {
                 })
             }
         })
+        if (landing) {
+            content.gravity = Gravity.CENTER_HORIZONTAL
+            title(getString(R.string.start_video))
+            content.addView(TextView(this).apply {
+                setText(R.string.external_player_hint)
+                textSize = 17f
+                setTextColor(getColor(R.color.cream))
+                gravity = Gravity.CENTER
+                setLineSpacing(0f, 1.15f)
+            })
+            content.addView(TextView(this).apply {
+                setText(R.string.test_connection)
+                textSize = 26f
+                setTextColor(getColor(R.color.cream))
+                typeface = resources.getFont(R.font.big_shoulders_bold)
+                gravity = Gravity.CENTER
+                setPadding(0, space * 3, 0, space / 2)
+                if (Build.VERSION.SDK_INT >= 28) isAccessibilityHeading = true
+            })
+        }
         when (state) {
-            Playback.Searching -> title("Searching for TVs…")
-            is Playback.Pick -> return showPicker(state, space)
+            is Playback.Searching -> if (landing) description("Searching for TVs…") else title("Searching for TVs…")
+            is Playback.Pick -> {
+                if (!landing) return showPicker(state, space)
+                description(getString(R.string.pick_test_tv))
+                addDevices(content, state, space)
+            }
             is Playback.Starting -> title("Connecting to ${state.name}…")
             is Playback.Playing -> {
                 title(state.title)
@@ -200,7 +230,7 @@ class PlaybackActivity : Activity() {
                 updateControls?.invoke(state)
             }
             is Playback.Failure -> {
-                title(state.message)
+                if (landing) description(state.message) else title(state.message)
                 state.hint?.let(::description)
                 button("Retry") {
                     if (state.source == null) requestCast() else PlaybackService.start(this, state.source)
@@ -209,7 +239,7 @@ class PlaybackActivity : Activity() {
             Playback.Finished -> return finish()
         }
         if (state is Playback.Starting) button(getString(R.string.stop), ::stopCasting)
-        setContentView(ScrollView(this).apply {
+        if (landing) showDeviceList(content) else setContentView(ScrollView(this).apply {
             isFillViewport = true
             addView(content)
         })
@@ -339,11 +369,27 @@ class PlaybackActivity : Activity() {
             if (Build.VERSION.SDK_INT >= 28) isAccessibilityHeading = true
         })
         content.addView(TextView(this).apply {
-            setText(if (state.test) R.string.pick_test_tv else R.string.pick_video_tv)
+            setText(R.string.pick_video_tv)
             textSize = 17f
             setTextColor(getColor(R.color.teal))
             setPadding(0, 0, 0, space * 3 / 2)
         })
+        addDevices(content, state, space)
+        showDeviceList(content)
+    }
+
+    private fun showDeviceList(content: LinearLayout) {
+        setContentView(ScrollView(this).apply {
+            if (Build.VERSION.SDK_INT >= 30) setOnApplyWindowInsetsListener { view, insets ->
+                val bars = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
+                view.setPadding(bars.left, bars.top, bars.right, bars.bottom)
+                insets
+            }
+            addView(content)
+        })
+    }
+
+    private fun addDevices(content: LinearLayout, state: Playback.Pick, space: Int) {
         fun divider() {
             content.addView(View(this).apply {
                 setBackgroundColor(getColor(R.color.cream))
@@ -367,28 +413,12 @@ class PlaybackActivity : Activity() {
             }, MATCH_PARENT, WRAP_CONTENT)
             divider()
         }
-        if (state.test) content.addView(TextView(this).apply {
-            setText(R.string.external_player_hint)
-            textSize = 16f
-            setTextColor(getColor(R.color.cream))
-            alpha = 0.8f
-            setLineSpacing(0f, 1.15f)
-            setPadding(0, space, 0, 0)
-        })
-        setContentView(ScrollView(this).apply {
-            if (Build.VERSION.SDK_INT >= 30) setOnApplyWindowInsetsListener { view, insets ->
-                val bars = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
-                view.setPadding(bars.left, bars.top, bars.right, bars.bottom)
-                insets
-            }
-            addView(content)
-        })
     }
 
     override fun onDestroy() {
         if (isFinishing && observing) {
             val state = PlaybackService.playback.value
-            if (state == Playback.Searching || state is Playback.Pick) stopCasting()
+            if (state is Playback.Searching || state is Playback.Pick) stopCasting()
         }
         scope.cancel()
         super.onDestroy()

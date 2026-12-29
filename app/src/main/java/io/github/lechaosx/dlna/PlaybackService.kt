@@ -26,7 +26,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import okhttp3.OkHttpClient
 
 sealed interface Playback {
-    data object Searching : Playback
+    data class Searching(val test: Boolean) : Playback
     data class Pick(val devices: List<String>, val test: Boolean, val select: (Int) -> Unit) : Playback
     data class Starting(val name: String) : Playback
     data class Playing(
@@ -36,7 +36,12 @@ sealed interface Playback {
         val state: PlaybackState,
         val controls: MediaController.TransportControls,
     ) : Playback
-    data class Failure(val message: String, val source: Intent? = null, val hint: String? = null) : Playback
+    data class Failure(
+        val message: String,
+        val source: Intent? = null,
+        val hint: String? = null,
+        val landing: Boolean = false,
+    ) : Playback
     data object Finished : Playback
 }
 
@@ -58,7 +63,7 @@ class PlaybackService : Service() {
         val playback = status.asStateFlow()
 
         fun start(context: Context, source: Intent) {
-            status.value = Playback.Searching
+            status.value = Playback.Searching(source.data == null)
             context.startForegroundService(Intent(context, PlaybackService::class.java)
                 .putExtra(Intent.EXTRA_TITLE, source.getStringExtra(Intent.EXTRA_TITLE))
                 .setDataAndType(source.data, source.type))
@@ -214,7 +219,7 @@ class PlaybackService : Service() {
             val manager = getSystemService(NotificationManager::class.java)
             manager.cancel(2)
             manager.createNotificationChannel(NotificationChannel("tv", "Playback", NotificationManager.IMPORTANCE_LOW))
-            connecting(Playback.Searching, "Searching for TVs…")
+            connecting(Playback.Searching(intent.data == null), "Searching for TVs…")
         }
         session = scope.launch {
             if (!wasStopping) control.dispatcher.cancelAll()
@@ -242,15 +247,15 @@ class PlaybackService : Service() {
             withContext(Dispatchers.Main.immediate) {
                 if (commands !== controls) return@withContext
                 commands = null
-                status.value = if (result is Playback.Failure) result.copy(source = intent) else result
                 if (result is Playback.Failure) {
+                    status.value = result.copy(source = intent, landing = (status.value as? Playback.Searching)?.test == true)
                     val error = Notification.Builder(this@PlaybackService, "tv")
                         .setSmallIcon(R.drawable.tv)
                         .setContentTitle(getString(R.string.app_name))
                         .setContentText(result.message)
                         .build()
                     getSystemService(NotificationManager::class.java).notify(2, error)
-                }
+                } else status.value = result
                 // Notification actions also advance the service start ID during this cast.
                 stopSelf()
             }
@@ -265,10 +270,7 @@ class PlaybackService : Service() {
             ?: return Playback.Failure("Connect to your TV’s Wi-Fi network")
         val devices = discover(local, control)
         if (devices.isEmpty()) {
-            val hint = getString(R.string.check_wifi)
-            return Playback.Failure("No TV found", hint = if (intent.data == null) {
-                hint + "\n\n" + getString(R.string.external_player_hint)
-            } else hint)
+            return Playback.Failure("No TV found", hint = getString(R.string.check_wifi))
         }
         val source = intent.dataString
         val selection = CompletableDeferred<Int>()
