@@ -7,6 +7,7 @@ import java.io.FilterInputStream
 import java.io.IOException
 import java.net.InetAddress
 import java.net.ProtocolException
+import java.net.SocketException
 import java.net.SocketTimeoutException
 import java.net.URLDecoder
 import java.util.UUID
@@ -126,6 +127,12 @@ class StreamProxy(
 
     // A seek can leave an earlier request blocked after the TV starts reading a new range.
     @Volatile private var latest: VideoRequest? = null
+    @Volatile private var lastRead = 0L
+
+    internal fun hasRecentProgress(now: Long = System.nanoTime()): Boolean {
+        val last = lastRead
+        return last != 0L && now - last < TimeUnit.SECONDS.toNanos(15)
+    }
 
     internal fun sourceState(now: Long = System.nanoTime()): Source {
         val request = latest ?: return Source.READY
@@ -137,7 +144,7 @@ class StreamProxy(
         }
     }
 
-    private class VideoRequest {
+    private inner class VideoRequest {
         @Volatile var pendingSince = System.nanoTime()
         @Volatile var failed = false
 
@@ -145,7 +152,7 @@ class StreamProxy(
             override fun read(buffer: ByteArray, offset: Int, count: Int): Int {
                 pendingSince = System.nanoTime()
                 try {
-                    return super.read(buffer, offset, count)
+                    return super.read(buffer, offset, count).also { if (it > 0) lastRead = System.nanoTime() }
                 } catch (e: IOException) {
                     failed = true
                     throw e
@@ -228,7 +235,7 @@ class StreamProxy(
                     super.read(buffer, offset, count).also { if (it == -1) throw EOFException() }
                 } catch (e: IOException) {
                     if (next == lastAttempt || closed ||
-                        (e !is SocketTimeoutException && e !is EOFException && e !is ProtocolException)
+                        (e !is SocketException && e !is SocketTimeoutException && e !is EOFException && e !is ProtocolException)
                     ) throw e
                     lastAttempt = next
                     log.warning("Resuming source after " + e.javaClass.simpleName)

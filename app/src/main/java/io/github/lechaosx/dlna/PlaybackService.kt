@@ -15,33 +15,17 @@ import android.media.VolumeProvider
 import android.media.session.MediaController
 import android.media.session.MediaSession
 import android.media.session.PlaybackState
-import android.net.ConnectivityManager
 import android.util.Log
 import io.github.lechaosx.dlna.DlnaRenderer.Command
-import java.net.Inet4Address
+import java.net.InetAddress
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.produceIn
-import kotlinx.coroutines.selects.select
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
 
 sealed interface Playback {
-    data class Pick(
-        val test: Boolean,
-        val title: String? = null,
-        val devices: List<Device> = emptyList(),
-        val searching: Boolean = true,
-        val onSelect: (Int) -> Unit = {},
-    ) : Playback {
-        data class Device(val name: String, val audioOnly: Boolean)
-
-        fun select(index: Int) {
-            if (!devices[index].audioOnly) onSelect(index)
-        }
-    }
     data class Starting(val name: String) : Playback
     data class Playing(
         val title: String,
@@ -76,15 +60,18 @@ class PlaybackService : Service() {
         private val status = MutableStateFlow<Playback>(Playback.Finished)
         val playback = status.asStateFlow()
 
-        private fun picker(source: Intent) = Playback.Pick(
-            test = source.data == null,
-            title = videoTitle(source.getStringExtra(Intent.EXTRA_TITLE), source.data?.lastPathSegment.orEmpty()),
-        )
+        const val SHOW_FAILURE = "show_failure"
 
-        fun start(context: Context, source: Intent) {
-            status.value = picker(source)
+        fun start(context: Context, source: Intent, device: DlnaRenderer) {
+            if (device.audioOnly) return
+            status.value = Playback.Starting(device.name)
             context.startForegroundService(Intent(context, PlaybackService::class.java)
                 .putExtra(Intent.EXTRA_TITLE, source.getStringExtra(Intent.EXTRA_TITLE))
+                .putExtra("device", device.name)
+                .putExtra("transport", device.transport.endpoint.toString())
+                .putExtra("transportType", device.transport.type)
+                .putExtra("rendering", device.rendering?.endpoint?.toString())
+                .putExtra("renderingType", device.rendering?.type)
                 .setDataAndType(source.data, source.type))
         }
     }
@@ -100,7 +87,8 @@ class PlaybackService : Service() {
     private lateinit var media: MediaSession
     private val art by lazy {
         Bitmap.createBitmap(256, 256, Bitmap.Config.ARGB_8888).also { bitmap ->
-            requireNotNull(getDrawable(R.drawable.media_art)).apply {
+            bitmap.eraseColor(getColor(R.color.navy))
+            requireNotNull(getDrawable(R.drawable.tv)).apply {
                 setBounds(0, 0, bitmap.width, bitmap.height)
                 draw(Canvas(bitmap))
             }
@@ -238,7 +226,8 @@ class PlaybackService : Service() {
             val manager = getSystemService(NotificationManager::class.java)
             manager.cancel(2)
             manager.createNotificationChannel(NotificationChannel("tv", "Playback", NotificationManager.IMPORTANCE_LOW))
-            connecting(picker(intent), getString(R.string.choose_tv))
+            val name = requireNotNull(intent.getStringExtra("device"))
+            connecting(Playback.Starting(name), "Connecting to $name…")
         }
         session = scope.launch {
             if (!wasStopping) control.dispatcher.cancelAll()
@@ -250,11 +239,7 @@ class PlaybackService : Service() {
                 throw e
             } catch (e: Exception) {
                 ensureActive()
-                val stage = when (status.value) {
-                    is Playback.Starting -> "Starting playback"
-                    is Playback.Playing -> "Monitoring playback"
-                    else -> "Discovering devices"
-                }
+                val stage = if (status.value is Playback.Playing) "Monitoring playback" else "Starting playback"
                 val reason = (e as? RendererFault)?.code?.let { "UPnP $it" } ?: e.javaClass.simpleName
                 Log.w("DLNA", "$stage failed: $reason")
                 when {
@@ -266,12 +251,23 @@ class PlaybackService : Service() {
             withContext(Dispatchers.Main.immediate) {
                 if (commands !== controls) return@withContext
                 commands = null
+                media.isActive = false
+                stopForeground(STOP_FOREGROUND_REMOVE)
                 if (result is Playback.Failure) {
+                    Log.w("DLNA", result.message)
                     status.value = result.copy(source = intent)
                     val error = Notification.Builder(this@PlaybackService, "tv")
                         .setSmallIcon(R.drawable.tv)
                         .setContentTitle(getString(R.string.app_name))
                         .setContentText(result.message)
+                        .setContentIntent(PendingIntent.getActivity(this@PlaybackService, 0,
+                            Intent(this@PlaybackService, PlaybackActivity::class.java)
+                                .setAction(SHOW_FAILURE)
+                                .putExtra("message", result.message)
+                                .putExtra("action", result.action)
+                                .putExtra("source", intent),
+                            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT))
+                        .setAutoCancel(true)
                         .build()
                     getSystemService(NotificationManager::class.java).notify(2, error)
                 } else status.value = result
@@ -289,24 +285,14 @@ class PlaybackService : Service() {
     )
 
     private suspend fun cast(intent: Intent, controls: PlaybackControls): Playback {
-        val network = getSystemService(ConnectivityManager::class.java)
-        val local = network.getLinkProperties(network.activeNetwork)?.linkAddresses
-            ?.map { it.address }?.filterIsInstance<Inet4Address>()?.firstOrNull()
-            ?: return Playback.Failure("Connect to your device’s Wi-Fi network")
+        val local = localAddress() ?: return Playback.Failure("Connect to your device’s Wi-Fi network")
         val source = intent.dataString
-        var foundDevices = false
-        val tv = chooseTV(discover(local, control), picker(intent), control.dispatcher::cancelAll) { next ->
-            foundDevices = true
-            withContext(Dispatchers.Main.immediate) {
-                if (commands === controls) status.value = next
-            }
-        } ?: return if (foundDevices) {
-            Playback.Failure("Only audio devices found", hint = "Turn on a device that can play video, then try again.")
-        } else Playback.Failure("No devices found", hint = getString(R.string.check_wifi))
-        withContext(Dispatchers.Main.immediate) {
-            if (commands !== controls) throw CancellationException()
-            connecting(Playback.Starting(tv.name), "Connecting to ${tv.name}…")
+        fun service(key: String) = intent.getStringExtra(key)?.let { url ->
+            DlnaRenderer.Service(requireNotNull(intent.getStringExtra(key + "Type")), url.toHttpUrl())
         }
+        val transport = requireNotNull(service("transport"))
+        val tv = DlnaRenderer(requireNotNull(intent.getStringExtra("device")), transport.endpoint.host,
+            InetAddress.getByName(transport.endpoint.host), control, transport, service("rendering"))
         val client = if (source == null) testVideoClient(resources.openRawResource(R.raw.tv_test).use { it.readBytes() })
             else OkHttpClient.Builder().readTimeout(0, TimeUnit.SECONDS).build()
         val title = intent.getStringExtra(Intent.EXTRA_TITLE)
@@ -346,7 +332,7 @@ class PlaybackService : Service() {
                         else -> PlaybackState.STATE_BUFFERING
                     }, position)
                 }
-                val finished = tv.monitor(controls.commands, controls::completed, controls::report)
+                val finished = tv.monitor(controls.commands, controls::completed, proxy::hasRecentProgress, controls::report)
                 return when {
                     proxy.sourceState() == StreamProxy.Source.FAILED -> Playback.Failure("Video source unavailable")
                     !finished -> videoRejected()
@@ -354,7 +340,6 @@ class PlaybackService : Service() {
                 }
             } finally {
                 controls.close()
-                media.isActive = false
                 if (!currentCoroutineContext().isActive) runCatching { tv.stop() }
             }
         }
@@ -362,35 +347,11 @@ class PlaybackService : Service() {
 
     override fun onDestroy() {
         commands?.close()
+        commands = null
+        if (status.value is Playback.Starting || status.value is Playback.Playing) status.value = Playback.Finished
         control.dispatcher.cancelAll()
         scope.cancel()
         media.release()
         super.onDestroy()
     }
-}
-
-internal suspend fun chooseTV(
-    candidates: Flow<DlnaRenderer>,
-    initial: Playback.Pick,
-    cancelProbes: () -> Unit = {},
-    show: suspend (Playback.Pick) -> Unit,
-): DlnaRenderer? = coroutineScope {
-    val devices = mutableListOf<DlnaRenderer>()
-    val selection = CompletableDeferred<Int>()
-    var picker = initial.copy(onSelect = { selection.complete(it) })
-    val replies = candidates.produceIn(this)
-    while (true) {
-        val tv = select<DlnaRenderer?> {
-            selection.onAwait { null }
-            replies.onReceiveCatching { it.getOrNull() }
-        } ?: break
-        if (devices.any { it.id == tv.id }) continue
-        devices.add(tv)
-        picker = picker.copy(devices = picker.devices + Playback.Pick.Device(tv.name, tv.audioOnly))
-        show(picker)
-    }
-    replies.cancel()
-    if (devices.all { it.audioOnly }) return@coroutineScope null
-    if (selection.isCompleted) cancelProbes() else show(picker.copy(searching = false))
-    devices[selection.await()]
 }

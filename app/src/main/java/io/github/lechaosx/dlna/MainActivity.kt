@@ -5,6 +5,8 @@ import android.Manifest.permission.POST_NOTIFICATIONS
 import android.animation.ValueAnimator
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.app.KeyguardManager
+import android.app.NotificationManager
 import android.content.Intent
 import android.content.pm.PackageManager.PERMISSION_GRANTED
 import android.graphics.Typeface
@@ -29,11 +31,16 @@ import android.widget.SeekBar
 import android.widget.TextView
 import android.window.OnBackInvokedCallback
 import android.window.OnBackInvokedDispatcher
+import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.launch
+import okhttp3.OkHttpClient
 
 class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -59,28 +66,52 @@ class PlaybackActivity : Activity() {
     private var observer: Job? = null
     private var inTestPicker = false
     private var testBack: OnBackInvokedCallback? = null
-    private var updatePicker: ((Playback.Pick) -> Boolean)? = null
+    private var picker: (() -> Unit)? = null
+    private var discovery: Job? = null
+    private var resumed = false
+    private val probes by lazy {
+        OkHttpClient.Builder().followRedirects(false).callTimeout(5, TimeUnit.SECONDS).build()
+    }
     private var updateControls: ((Playback.Playing) -> Unit)? = null
     private var ticker: Job? = null
     private var started = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        if (savedInstanceState?.getBoolean("observing") == true) observe() else open()
+        when {
+            savedInstanceState?.getBoolean("observing") == true -> observe()
+            savedInstanceState?.getBoolean("picking") == true -> requestCast()
+            else -> open()
+        }
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
         outState.putBoolean("observing", observer != null)
+        outState.putBoolean("picking", picker != null)
         super.onSaveInstanceState(outState)
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        stopDiscovery()
+        picker = null
         setIntent(intent)
         open()
     }
 
+    @Suppress("DEPRECATION")
     private fun open() {
+        if (intent.action == PlaybackService.SHOW_FAILURE) {
+            val current = PlaybackService.playback.value
+            if (current is Playback.Playing || current is Playback.Starting) observe()
+            else {
+                observer?.cancel()
+                observer = null
+                render(Playback.Failure(requireNotNull(intent.getStringExtra("message")),
+                    intent.getParcelableExtra("source"), action = requireNotNull(intent.getStringExtra("action"))))
+            }
+            return
+        }
         if (intent.action == Intent.ACTION_MAIN || intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0) {
             when (PlaybackService.playback.value) {
                 Playback.Finished, is Playback.Failure -> showHome()
@@ -92,26 +123,27 @@ class PlaybackActivity : Activity() {
     }
 
     private fun showHome() {
+        stopDiscovery()
+        picker = null
         observer?.cancel()
         observer = null
         setIntent(Intent(Intent.ACTION_MAIN))
         render(null)
     }
 
-    private fun leaveTestPicker() {
-        val state = PlaybackService.playback.value
-        if (state is Playback.Pick && state.test) stopCasting()
-        showHome()
-    }
-
     // Android 12 and earlier lack OnBackInvokedDispatcher.
     @SuppressLint("GestureBackNavigation")
     @Suppress("DEPRECATION", "OVERRIDE_DEPRECATION")
     override fun onBackPressed() {
-        if (inTestPicker) leaveTestPicker() else super.onBackPressed()
+        if (inTestPicker) showHome() else super.onBackPressed()
     }
 
     private fun requestCast() {
+        observer?.cancel()
+        observer = null
+        ticker?.cancel()
+        updateControls = null
+        getSystemService(NotificationManager::class.java).cancel(2)
         val permissions = buildList {
             if (Build.VERSION.SDK_INT >= 37 && checkSelfPermission(ACCESS_LOCAL_NETWORK) != PERMISSION_GRANTED) {
                 add(ACCESS_LOCAL_NETWORK)
@@ -120,7 +152,7 @@ class PlaybackActivity : Activity() {
                 !shouldShowRequestPermissionRationale(POST_NOTIFICATIONS)
             ) add(POST_NOTIFICATIONS)
         }
-        if (permissions.isEmpty()) startCasting() else requestPermissions(permissions.toTypedArray(), 1)
+        if (permissions.isEmpty()) showPicker() else requestPermissions(permissions.toTypedArray(), 1)
     }
 
     override fun onRequestPermissionsResult(code: Int, permissions: Array<out String>, results: IntArray) {
@@ -128,13 +160,38 @@ class PlaybackActivity : Activity() {
         if (Build.VERSION.SDK_INT >= 37 && checkSelfPermission(ACCESS_LOCAL_NETWORK) != PERMISSION_GRANTED) {
             render(Playback.Failure("Allow local network access to find devices"))
         } else {
-            startCasting()
+            showPicker()
         }
     }
 
-    private fun startCasting() {
-        PlaybackService.start(this, intent)
-        observe()
+    override fun onResume() {
+        super.onResume()
+        resumed = true
+        startDiscovery()
+    }
+
+    override fun onPause() {
+        resumed = false
+        stopDiscovery()
+        super.onPause()
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) startDiscovery()
+    }
+
+    private fun startDiscovery() {
+        if (resumed && discovery == null && !getSystemService(KeyguardManager::class.java).isKeyguardLocked) {
+            picker?.invoke()
+        }
+    }
+
+    private fun stopDiscovery() {
+        if (discovery == null) return
+        discovery?.cancel()
+        discovery = null
+        probes.dispatcher.cancelAll()
     }
 
     private fun observe() {
@@ -162,8 +219,6 @@ class PlaybackActivity : Activity() {
         ticker?.cancel()
         if (state is Playback.Playing) updateControls?.let { return it(state) }
         updateControls = null
-        if (state is Playback.Pick && updatePicker?.invoke(state) == true) return
-        updatePicker = null
         val space = (24 * resources.displayMetrics.density).toInt()
         val content = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -203,17 +258,7 @@ class PlaybackActivity : Activity() {
                 setOnClickListener { click() }
             }, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { topMargin = space / 2 })
         }
-        inTestPicker = when (state) {
-            is Playback.Pick -> state.test
-            is Playback.Failure -> (state.source ?: intent).data == null
-            else -> false
-        }
-        if (Build.VERSION.SDK_INT >= 33) {
-            testBack?.let { onBackInvokedDispatcher.unregisterOnBackInvokedCallback(it) }
-            testBack = if (inTestPicker) OnBackInvokedCallback(::leaveTestPicker).also {
-                onBackInvokedDispatcher.registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT, it)
-            } else null
-        }
+        setTestBack(state is Playback.Failure && (state.source ?: intent).data == null)
         content.addView(ImageView(this).apply {
             setImageResource(R.drawable.tv)
             if (state == null) layoutParams = LinearLayout.LayoutParams(space * 5, space * 5)
@@ -249,7 +294,6 @@ class PlaybackActivity : Activity() {
                     }
                 }, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { topMargin = space * 3 })
             }
-            is Playback.Pick -> return showPicker(state, space)
             is Playback.Starting -> title("Connecting to ${state.name}…")
             is Playback.Playing -> {
                 title(state.title)
@@ -260,7 +304,8 @@ class PlaybackActivity : Activity() {
                 title(state.message)
                 state.hint?.let(::description)
                 button(state.action) {
-                    if (state.source == null) requestCast() else PlaybackService.start(this, state.source)
+                    state.source?.let { setIntent(it) }
+                    requestCast()
                 }
             }
             Playback.Finished -> return finish()
@@ -372,7 +417,19 @@ class PlaybackActivity : Activity() {
         }
     }
 
-    private fun showPicker(state: Playback.Pick, space: Int) {
+    private fun setTestBack(enabled: Boolean) {
+        inTestPicker = enabled
+        if (Build.VERSION.SDK_INT >= 33) {
+            testBack?.let { onBackInvokedDispatcher.unregisterOnBackInvokedCallback(it) }
+            testBack = if (enabled) OnBackInvokedCallback(::showHome).also {
+                onBackInvokedDispatcher.registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT, it)
+            } else null
+        }
+    }
+
+    private fun showPicker() {
+        setTestBack(intent.data == null)
+        val space = (24 * resources.displayMetrics.density).toInt()
         val content = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(space, space, space, space)
@@ -387,7 +444,8 @@ class PlaybackActivity : Activity() {
             compoundDrawablePadding = space / 3
             gravity = Gravity.CENTER_VERTICAL
         })
-        val subtitle = if (state.test) getString(R.string.pick_test_tv) else state.title
+        val subtitle = if (intent.data == null) getString(R.string.pick_test_tv)
+            else videoTitle(intent.getStringExtra(Intent.EXTRA_TITLE), intent.data?.lastPathSegment.orEmpty())
         content.addView(TextView(this).apply {
             setText(R.string.choose_tv)
             textSize = 44f
@@ -406,7 +464,6 @@ class PlaybackActivity : Activity() {
         })
         val rows = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         content.addView(rows, MATCH_PARENT, WRAP_CONTENT)
-        addDivider(rows)
         val search = TextView(this).apply {
             setText(R.string.search_devices)
             textSize = 16f
@@ -414,18 +471,44 @@ class PlaybackActivity : Activity() {
             setPadding(0, space, 0, 0)
         }
         content.addView(search)
-        var current = state
-        addDevices(rows, state, space, 0)
-        search.visibility = if (state.searching) View.VISIBLE else View.GONE
-        updatePicker = update@{ picker ->
-            if (current.test != picker.test || current.title != picker.title ||
-                current.devices.isNotEmpty() && current.onSelect !== picker.onSelect) return@update false
-            addDevices(rows, picker, space, current.devices.size)
-            current = picker
-            search.visibility = if (picker.searching) View.VISIBLE else View.GONE
-            true
+        picker = {
+            rows.removeAllViews()
+            addDivider(rows)
+            search.setText(R.string.search_devices)
+            discovery = scope.launch { searchDevices(rows, search, space) }
         }
         showDeviceList(content)
+        startDiscovery()
+    }
+
+    private suspend fun searchDevices(rows: LinearLayout, search: TextView, space: Int) {
+        var shown = emptyList<DlnaRenderer>()
+        scanDevices {
+            localAddress()?.let { discover(it, probes) } ?: emptyFlow()
+        }.flowOn(Dispatchers.IO).collect { devices ->
+            val canAppend = shown.size <= devices.size && shown.indices.all {
+                val old = shown[it]
+                val next = devices[it]
+                old.id == next.id && old.name == next.name && old.audioOnly == next.audioOnly
+            }
+            if (!canAppend) {
+                rows.removeAllViews()
+                addDivider(rows)
+            }
+            val start = if (canAppend) shown.size else 0
+            shown = devices
+            for (index in start until devices.size) {
+                addDevice(rows, devices[index], space) {
+                    if (discovery != null) {
+                        stopDiscovery()
+                        picker = null
+                        PlaybackService.start(this, intent, shown[index])
+                        observe()
+                    }
+                }
+            }
+            search.setText(if (devices.isEmpty()) R.string.check_wifi else R.string.search_devices)
+        }
     }
 
     private fun showDeviceList(content: LinearLayout) {
@@ -446,35 +529,29 @@ class PlaybackActivity : Activity() {
         }, MATCH_PARENT, resources.displayMetrics.density.toInt().coerceAtLeast(1))
     }
 
-    private fun addDevices(content: LinearLayout, state: Playback.Pick, space: Int, shown: Int) {
-        for (index in shown until state.devices.size) {
-            val device = state.devices[index]
-            content.addView(Button(this, null, android.R.attr.borderlessButtonStyle).apply {
-                text = if (device.audioOnly) getString(R.string.audio_only, device.name) else device.name
-                isAllCaps = false
-                isSingleLine = false
-                textSize = 17f
-                setTextColor(getColor(R.color.cream))
-                gravity = Gravity.START or Gravity.CENTER_VERTICAL
-                setCompoundDrawablesRelativeWithIntrinsicBounds(R.drawable.display, 0,
-                    if (device.audioOnly) 0 else R.drawable.chevron, 0)
-                compoundDrawablePadding = space * 2 / 3
-                setPadding(0, space * 3 / 4, 0, space * 3 / 4)
-                minHeight = space * 3
-                if (device.audioOnly) {
-                    isEnabled = false
-                    alpha = 0.65f
-                } else setOnClickListener { state.select(index) }
-            }, MATCH_PARENT, WRAP_CONTENT)
-            addDivider(content)
-        }
+    private fun addDevice(content: LinearLayout, device: DlnaRenderer, space: Int, select: () -> Unit) {
+        content.addView(Button(this, null, android.R.attr.borderlessButtonStyle).apply {
+            text = if (device.audioOnly) getString(R.string.audio_only, device.name) else device.name
+            isAllCaps = false
+            isSingleLine = false
+            textSize = 17f
+            setTextColor(getColor(R.color.cream))
+            gravity = Gravity.START or Gravity.CENTER_VERTICAL
+            setCompoundDrawablesRelativeWithIntrinsicBounds(R.drawable.display, 0,
+                if (device.audioOnly) 0 else R.drawable.chevron, 0)
+            compoundDrawablePadding = space * 2 / 3
+            setPadding(0, space * 3 / 4, 0, space * 3 / 4)
+            minHeight = space * 3
+            if (device.audioOnly) {
+                isEnabled = false
+                alpha = 0.65f
+            } else setOnClickListener { if (isAttachedToWindow) select() }
+        }, MATCH_PARENT, WRAP_CONTENT)
+        addDivider(content)
     }
 
     override fun onDestroy() {
-        if (isFinishing && observer != null) {
-            val state = PlaybackService.playback.value
-            if (state is Playback.Pick) stopCasting()
-        }
+        stopDiscovery()
         scope.cancel()
         super.onDestroy()
     }

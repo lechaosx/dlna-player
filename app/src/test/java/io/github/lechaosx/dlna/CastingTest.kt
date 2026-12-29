@@ -12,6 +12,10 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.filter
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.take
+import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.launch
 import org.junit.After
 import org.junit.Assert.*
@@ -26,6 +30,30 @@ class CastingTest {
         okhttp3.Request.Builder().url("$base/transport").build().url)
 
     @After fun shutdown() = server.stop(0)
+
+    @Test fun discoversDevicesAppearingLaterWithoutRepeatingRows() = runTest {
+        val first = DlnaRenderer("First", "1", host, client, transport)
+        val second = DlnaRenderer("Second", "2", host, client, transport)
+        var attempt = 0
+        val screens = scanDevices {
+            when (++attempt) {
+                1 -> emptyFlow()
+                2 -> flowOf(first)
+                else -> flowOf(first, second)
+            }
+        }.filter { it.isNotEmpty() }.take(3).toList()
+        assertEquals(listOf(listOf(first), listOf(first), listOf(first, second)), screens)
+        assertTrue(testScheduler.currentTime > 0)
+    }
+
+    @Test fun resumesSearchingAfterANetworkFailure() = runTest {
+        val receiver = DlnaRenderer("First", "1", host, client, transport)
+        var attempt = 0
+        val found = scanDevices {
+            if (++attempt == 1) flow { throw java.io.IOException("No network") } else flowOf(receiver)
+        }.first { it.isNotEmpty() }
+        assertEquals(listOf(receiver), found)
+    }
 
     @Test fun onlyExplicitAudioSinksBlockSelection() = runTest {
         val description = """
@@ -50,26 +78,12 @@ class CastingTest {
             exchange.sendResponseHeaders(if (supported) 200 else 500, xml.size.toLong())
             exchange.responseBody.use { it.write(xml) }
         }
-        val fallback = DlnaRenderer("Display", "2", host, client, transport)
         val audio = "http-get:*:audio/mpeg:*,http-get:*:audio/L16;rate=44100;channels=2:*"
         for (report in listOf(audio, "$audio,http-get:*:video/mp4:*", "$audio,http-get:*:*:*",
             "$audio,http-get:*:application/octet-stream:*", "$audio,bad", "http-get:*:audio/mpeg", "", "error")) {
             sink = report
             val receiver = requireNotNull(rendererFrom("Location: $base/device", host, client))
-            for (test in listOf(false, true)) {
-                if (report == audio) {
-                    kotlinx.coroutines.withTimeout(1000) {
-                        assertNull(chooseTV(flowOf(receiver), Playback.Pick(test)) { it.select(0) })
-                    }
-                }
-                val chosen = chooseTV(flowOf(receiver, fallback), Playback.Pick(test)) { picker ->
-                    if (!picker.searching) {
-                        picker.select(0)
-                        picker.select(1)
-                    }
-                }
-                assertSame(report, if (report == audio) fallback else receiver, chosen)
-            }
+            assertEquals(report, report == audio, receiver.audioOnly)
         }
     }
 
@@ -81,15 +95,6 @@ class CastingTest {
         assertNull(videoTitle(null, "0123456789abcdef0123456789abcdef.mp4"))
     }
 
-    @Test fun discoveryErrorIsCaughtByTheCaller() = runTest {
-        val failure = java.io.IOException("No network")
-        val caught = runCatching {
-            chooseTV(flow { throw failure }, Playback.Pick(false)) { fail() }
-        }
-        assertTrue(caught.exceptionOrNull() is java.io.IOException)
-        assertEquals(failure.message, caught.exceptionOrNull()?.message)
-    }
-
     @Test fun canSelectFirstTVWhileOtherRepliesArePending() = runTest {
         val first = DlnaRenderer("First", "1", host, client, transport)
         val candidates = flow {
@@ -97,31 +102,20 @@ class CastingTest {
             delay(2000)
             emit(DlnaRenderer("Late", "2", host, client, transport))
         }
-        val screens = mutableListOf<Playback.Pick>()
-        val chosen = chooseTV(candidates, Playback.Pick(false)) { picker ->
-            screens.add(picker)
-            picker.select(0)
-        }
-        assertSame(first, chosen)
+        assertSame(first, scanDevices { candidates }.first().single())
         assertEquals(0L, testScheduler.currentTime)
-        assertEquals(listOf(listOf("First")), screens.map { picker -> picker.devices.map { it.name } })
-        assertTrue(screens.single().searching)
     }
 
-    @Test fun appendsUniqueTVsAndKeepsThemSelectableAfterSearch() = runTest {
+    @Test fun appendsUniqueDevicesAndExpiresMissingOnesAfterTwoMisses() = runTest {
         val first = DlnaRenderer("First", "1", host, client, transport)
         val second = DlnaRenderer("Second", "2", host, client, transport)
-        val screens = mutableListOf<Playback.Pick>()
-        val chosen = chooseTV(flowOf(first, first, second), Playback.Pick(true)) { picker ->
-            screens.add(picker)
-            if (!picker.searching) picker.select(1)
-        }
-        assertSame(second, chosen)
-        assertEquals(listOf(listOf("First"), listOf("First", "Second"), listOf("First", "Second")),
-            screens.map { picker -> picker.devices.map { it.name } })
-        assertEquals(listOf(true, true, false), screens.map { it.searching })
-        assertTrue(screens.all { it.test })
-        assertNull(chooseTV(emptyFlow(), Playback.Pick(true)) { fail() })
+        var attempt = 0
+        val screens = scanDevices {
+            if (++attempt == 1) flowOf(first, first, second) else flowOf(second)
+        }.take(5).toList()
+        assertEquals(listOf(first), screens.first())
+        assertTrue(screens.subList(1, 4).all { it == listOf(first, second) })
+        assertEquals(listOf(second), screens.last())
     }
 
     @Test fun connectionTestSupportsPlaybackAndSeekingWithoutAnOriginServer() {

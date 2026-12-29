@@ -80,8 +80,8 @@ class DlnaRenderer(
     val id: String,
     val address: InetAddress,
     private val client: OkHttpClient,
-    private val transport: Service,
-    private val rendering: Service? = null,
+    internal val transport: Service,
+    internal val rendering: Service? = null,
     connectionManager: Service? = null,
 ) {
     data class Service(val type: String, val endpoint: HttpUrl)
@@ -180,6 +180,7 @@ class DlnaRenderer(
     suspend fun monitor(
         commands: Channel<Command> = Channel(Channel.BUFFERED),
         completed: (Command, Boolean) -> Unit = { _, _ -> },
+        hasRecentProgress: () -> Boolean = { false },
         onState: (Status) -> Unit,
     ): Boolean {
         var playing = false
@@ -252,7 +253,7 @@ class DlnaRenderer(
             val current = try {
                 state().also { errors = 0 }
             } catch (e: IOException) {
-                if (++errors >= 3) throw e
+                if (++errors >= 3 && !hasRecentProgress()) throw e
                 continue
             }
             when (current) {
