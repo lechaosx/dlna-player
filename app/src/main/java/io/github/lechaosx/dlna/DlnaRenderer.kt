@@ -1,7 +1,8 @@
 package io.github.lechaosx.dlna
 
 import java.io.IOException
-import kotlinx.coroutines.delay
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.channels.Channel
 import java.net.InetAddress
 import java.util.concurrent.TimeUnit
 import javax.xml.parsers.DocumentBuilderFactory
@@ -115,12 +116,23 @@ class DlnaRenderer(
         return info.value("CurrentTransportState")
     }
 
-    suspend fun monitor(onState: (String) -> Unit): Boolean {
+    enum class Command { PLAY, PAUSE }
+
+    suspend fun monitor(commands: Channel<Command> = Channel(Channel.CONFLATED), onState: (String) -> Unit): Boolean {
         var playing = false
         var attempts = 0
         var errors = 0
         while (playing || attempts++ < 60) {
-            delay(if (playing) 5000 else 1500)
+            val command = withTimeoutOrNull(if (playing) 5000L else 1500L) { commands.receive() }
+            try {
+                when (command) {
+                    Command.PLAY -> client.command("Play", "<Speed>1</Speed>")
+                    Command.PAUSE -> client.command("Pause")
+                    null -> Unit
+                }
+            } catch (_: IOException) {
+                // A TV can reject a command or lose its reply while playback continues.
+            }
             val current = try {
                 state().also { errors = 0 }
             } catch (e: IOException) {

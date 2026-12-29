@@ -7,6 +7,9 @@ import java.net.URL
 import javax.xml.parsers.DocumentBuilderFactory
 import okhttp3.OkHttpClient
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import org.junit.After
 import org.junit.Assert.*
 import org.junit.Test
@@ -211,6 +214,66 @@ class CastingTest {
         StreamProxy(host, host, client, "$base/0123456789abcdef0123456789abcdef.mkv").use {
             assertEquals("Video", it.title)
         }
+    }
+
+    @Test fun controlsTheCurrentVideoWithoutReloadingIt() = runTest {
+        val actions = mutableListOf<String>()
+        val states = listOf("PLAYING", "PAUSED_PLAYBACK", "PLAYING", "STOPPED").iterator()
+        var playRequest = ""
+        server.createContext("/transport") { exchange ->
+            val action = exchange.requestHeaders.getFirst("SOAPAction").substringAfter('#').trim('"')
+            actions += action
+            if (action == "Play") playRequest = exchange.requestBody.bufferedReader().readText()
+            val state = if (action == "GetTransportInfo") states.next() else ""
+            val body = "<Envelope><CurrentTransportState>$state</CurrentTransportState></Envelope>".toByteArray()
+            exchange.sendResponseHeaders(200, body.size.toLong())
+            exchange.responseBody.use { it.write(body) }
+        }
+        val tv = DlnaRenderer("LG", "lg", host, client, "urn:schemas-upnp-org:service:AVTransport:1",
+            okhttp3.Request.Builder().url("$base/transport").build().url)
+        val commands = Channel<DlnaRenderer.Command>(Channel.CONFLATED)
+        val observed = mutableListOf<String>()
+        assertTrue(tv.monitor(commands) { state ->
+            observed += state
+            when (observed.size) {
+                1 -> commands.trySend(DlnaRenderer.Command.PAUSE)
+                2 -> commands.trySend(DlnaRenderer.Command.PLAY)
+            }
+        })
+        assertEquals(listOf("GetTransportInfo", "Pause", "GetTransportInfo", "Play", "GetTransportInfo", "GetTransportInfo"), actions)
+        assertTrue(playRequest.contains("<Speed>1</Speed>"))
+        assertEquals(listOf("PLAYING", "PAUSED_PLAYBACK", "PLAYING"), observed)
+    }
+
+    @Test fun rejectedPauseCommandsDoNotCountAsFailedPolls() = runTest {
+        var polls = 0
+        var rejected = 0
+        server.createContext("/transport") { exchange ->
+            val pause = exchange.requestHeaders.getFirst("SOAPAction").endsWith("#Pause\"")
+            val body = if (pause) {
+                rejected++
+                "<Envelope><errorCode>701</errorCode></Envelope>"
+            } else {
+                val state = if (++polls <= 4) "PLAYING" else "STOPPED"
+                "<Envelope><CurrentTransportState>$state</CurrentTransportState></Envelope>"
+            }
+            exchange.sendResponseHeaders(if (pause) 500 else 200, body.length.toLong())
+            exchange.responseBody.use { it.write(body.toByteArray()) }
+        }
+        val tv = DlnaRenderer("LG", "lg", host, client, "urn:schemas-upnp-org:service:AVTransport:1",
+            okhttp3.Request.Builder().url("$base/transport").build().url)
+        val commands = Channel<DlnaRenderer.Command>(Channel.CONFLATED)
+        launch {
+            delay(2000)
+            repeat(3) {
+                commands.send(DlnaRenderer.Command.PAUSE)
+                delay(500)
+            }
+        }
+        val observed = mutableListOf<String>()
+        assertTrue(tv.monitor(commands) { observed += it })
+        assertEquals(3, rejected)
+        assertEquals(List(4) { "PLAYING" }, observed)
     }
 
     @Test fun reportsTransportErrorsEvenWhenTheTvReturnsStopped() = runTest {

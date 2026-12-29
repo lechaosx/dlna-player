@@ -7,11 +7,18 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Intent
 import android.content.Context
+import android.graphics.drawable.Icon
+import android.media.MediaMetadata
+import android.media.VolumeProvider
+import android.media.session.MediaSession
+import android.media.session.PlaybackState
 import android.net.ConnectivityManager
 import android.util.Log
+import io.github.lechaosx.dlna.DlnaRenderer.Command
 import java.net.Inet4Address
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.*
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import okhttp3.OkHttpClient
@@ -50,26 +57,82 @@ class PlaybackService : Service() {
         .callTimeout(5, TimeUnit.SECONDS)
         .build()
     private var session: Job? = null
+    private var commands: Channel<Command>? = null
+    private lateinit var media: MediaSession
+
+    override fun onCreate() {
+        super.onCreate()
+        media = MediaSession(this, "DLNA")
+        media.setPlaybackToRemote(object : VolumeProvider(VOLUME_CONTROL_FIXED, 0, 0) {})
+        media.setSessionActivity(showPlayback())
+        media.setCallback(object : MediaSession.Callback() {
+            override fun onPlay() { commands?.trySend(Command.PLAY) }
+            override fun onPause() { commands?.trySend(Command.PAUSE) }
+            override fun onStop() {
+                startService(Intent(this@PlaybackService, PlaybackService::class.java).setAction(STOP))
+            }
+            override fun onCustomAction(action: String, extras: android.os.Bundle?) {
+                if (action == STOP) onStop()
+            }
+        })
+    }
 
     override fun onBind(intent: Intent) = null
 
-    private fun notification(playing: Playback.Playing? = null): Notification {
+    private fun showPlayback(): PendingIntent {
         val show = Intent(this, PlaybackActivity::class.java).setAction(Intent.ACTION_MAIN)
-        val stop = Intent(this, PlaybackService::class.java).setAction(STOP)
-        val action = PendingIntent.getService(this, 0, stop, PendingIntent.FLAG_IMMUTABLE)
+        return PendingIntent.getActivity(this, 0, show, PendingIntent.FLAG_IMMUTABLE)
+    }
+
+    private fun action(command: String, label: String, icon: Int): Notification.Action {
+        val intent = Intent(this, PlaybackService::class.java).setAction(command)
+        val pending = PendingIntent.getService(this, 0, intent, PendingIntent.FLAG_IMMUTABLE)
+        return Notification.Action.Builder(Icon.createWithResource(this, icon), label, pending).build()
+    }
+
+    private fun notification(playing: Playback.Playing? = null, paused: Boolean = false): Notification {
         return Notification.Builder(this, "tv")
             .setSmallIcon(R.drawable.tv)
-            .setContentIntent(PendingIntent.getActivity(this, 0, show, PendingIntent.FLAG_IMMUTABLE))
+            .setContentIntent(showPlayback())
             .setContentTitle(playing?.title ?: getString(R.string.app_name))
             .setContentText(playing?.description)
             .setOnlyAlertOnce(true)
             .setOngoing(true)
-            .addAction(Notification.Action.Builder(null, "Stop", action).build())
+            .apply {
+                if (playing != null) {
+                    setStyle(Notification.MediaStyle().setMediaSession(media.sessionToken).setShowActionsInCompactView(0, 1))
+                    addAction(if (paused) action(Command.PLAY.name, "Play", android.R.drawable.ic_media_play)
+                        else action(Command.PAUSE.name, "Pause", android.R.drawable.ic_media_pause))
+                }
+            }
+            .addAction(action(STOP, "Stop", R.drawable.stop))
             .build()
     }
 
+    private fun updateMedia(playing: Playback.Playing, state: Int) {
+        val paused = state == PlaybackState.STATE_PAUSED
+        val toggle = if (paused) PlaybackState.ACTION_PLAY else PlaybackState.ACTION_PAUSE
+        media.setMetadata(MediaMetadata.Builder()
+            .putString(MediaMetadata.METADATA_KEY_TITLE, playing.title)
+            .putString(MediaMetadata.METADATA_KEY_ARTIST, playing.description)
+            .build())
+        media.setPlaybackState(PlaybackState.Builder()
+            .setState(state, PlaybackState.PLAYBACK_POSITION_UNKNOWN, if (paused) 0f else 1f)
+            .setActions(toggle or PlaybackState.ACTION_PLAY_PAUSE or PlaybackState.ACTION_STOP)
+            .addCustomAction(STOP, "Stop", R.drawable.stop)
+            .build())
+        media.isActive = true
+        startForeground(1, notification(playing, paused))
+    }
+
     override fun onStartCommand(intent: Intent, flags: Int, startId: Int): Int {
+        if (intent.action == Command.PLAY.name || intent.action == Command.PAUSE.name) {
+            commands?.trySend(Command.valueOf(intent.action!!)) ?: stopSelf(startId)
+            return START_NOT_STICKY
+        }
         val previous = session
+        val controls = Channel<Command>(Channel.CONFLATED)
+        commands = controls
         val stopping = intent.action == STOP
         if (!stopping) {
             val manager = getSystemService(NotificationManager::class.java)
@@ -82,7 +145,7 @@ class PlaybackService : Service() {
             withContext(NonCancellable) { previous?.cancelAndJoin() }
             ensureActive()
             val result = try {
-                if (stopping) Playback.Finished else cast(intent)
+                if (stopping) Playback.Finished else cast(intent, controls)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -110,12 +173,18 @@ class PlaybackService : Service() {
                     .build()
                 getSystemService(NotificationManager::class.java).notify(2, error)
             }
-            stopSelf(startId)
+            // Notification actions also advance the service start ID during this cast.
+            withContext(Dispatchers.Main.immediate) {
+                if (commands === controls) {
+                    commands = null
+                    stopSelf()
+                }
+            }
         }
         return START_NOT_STICKY
     }
 
-    private suspend fun cast(intent: Intent): Playback {
+    private suspend fun cast(intent: Intent, controls: Channel<Command>): Playback {
         status.value = Playback.Searching
         val network = getSystemService(ConnectivityManager::class.java)
         val local = network.getLinkProperties(network.activeNetwork)?.linkAddresses
@@ -138,7 +207,7 @@ class PlaybackService : Service() {
             currentCoroutineContext().ensureActive()
             try {
                 tv.play(proxy.url, proxy.mime, proxy.title, proxy.features)
-                val finished = tv.monitor { state ->
+                val finished = tv.monitor(controls) { state ->
                     val source = proxy.sourceState()
                     val description = when {
                         state == "PAUSED_PLAYBACK" -> "Paused on ${tv.name}"
@@ -150,7 +219,11 @@ class PlaybackService : Service() {
                     val playing = Playback.Playing(proxy.title, description)
                     if (status.value != playing) {
                         status.value = playing
-                        startForeground(1, notification(playing))
+                        updateMedia(playing, when {
+                            state == "PAUSED_PLAYBACK" -> PlaybackState.STATE_PAUSED
+                            state == "PLAYING" && source == StreamProxy.Source.READY -> PlaybackState.STATE_PLAYING
+                            else -> PlaybackState.STATE_BUFFERING
+                        })
                     }
                 }
                 return when {
@@ -159,6 +232,7 @@ class PlaybackService : Service() {
                     else -> Playback.Finished
                 }
             } finally {
+                media.isActive = false
                 if (!currentCoroutineContext().isActive) runCatching { tv.stop() }
             }
         }
@@ -167,6 +241,7 @@ class PlaybackService : Service() {
     override fun onDestroy() {
         control.dispatcher.cancelAll()
         scope.cancel()
+        media.release()
         super.onDestroy()
     }
 }
