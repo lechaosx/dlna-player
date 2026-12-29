@@ -30,7 +30,7 @@ sealed interface Playback {
     data class Pick(val devices: List<String>, val test: Boolean, val select: (Int) -> Unit) : Playback
     data class Starting(val name: String) : Playback
     data class Playing(val title: String, val description: String) : Playback
-    data class Failure(val message: String, val source: Intent? = null) : Playback
+    data class Failure(val message: String, val source: Intent? = null, val hint: String? = null) : Playback
     data object Finished : Playback
 }
 
@@ -223,7 +223,12 @@ class PlaybackService : Service() {
             ?.map { it.address }?.filterIsInstance<Inet4Address>()?.firstOrNull()
             ?: return Playback.Failure("Connect to your TV’s Wi-Fi network")
         val devices = discover(local, control)
-        if (devices.isEmpty()) return Playback.Failure("No TV found")
+        if (devices.isEmpty()) {
+            val hint = getString(R.string.check_wifi)
+            return Playback.Failure("No TV found", hint = if (intent.data == null) {
+                hint + "\n\n" + getString(R.string.external_player_hint)
+            } else hint)
+        }
         val source = intent.dataString
         val selection = CompletableDeferred<Int>()
         val picker = Playback.Pick(devices.map { it.name }, test = source == null) { selection.complete(it) }
