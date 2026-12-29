@@ -259,7 +259,7 @@ class PlaybackActivity : Activity() {
             is Playback.Failure -> {
                 title(state.message)
                 state.hint?.let(::description)
-                button("Retry") {
+                button(state.action) {
                     if (state.source == null) requestCast() else PlaybackService.start(this, state.source)
                 }
             }
@@ -419,7 +419,7 @@ class PlaybackActivity : Activity() {
         search.visibility = if (state.searching) View.VISIBLE else View.GONE
         updatePicker = update@{ picker ->
             if (current.test != picker.test || current.title != picker.title ||
-                current.devices.isNotEmpty() && current.select !== picker.select) return@update false
+                current.devices.isNotEmpty() && current.onSelect !== picker.onSelect) return@update false
             addDevices(rows, picker, space, current.devices.size)
             current = picker
             search.visibility = if (picker.searching) View.VISIBLE else View.GONE
@@ -448,18 +448,23 @@ class PlaybackActivity : Activity() {
 
     private fun addDevices(content: LinearLayout, state: Playback.Pick, space: Int, shown: Int) {
         for (index in shown until state.devices.size) {
+            val device = state.devices[index]
             content.addView(Button(this, null, android.R.attr.borderlessButtonStyle).apply {
-                text = state.devices[index]
+                text = if (device.audioOnly) getString(R.string.audio_only, device.name) else device.name
                 isAllCaps = false
                 isSingleLine = false
                 textSize = 17f
                 setTextColor(getColor(R.color.cream))
                 gravity = Gravity.START or Gravity.CENTER_VERTICAL
-                setCompoundDrawablesRelativeWithIntrinsicBounds(R.drawable.display, 0, R.drawable.chevron, 0)
+                setCompoundDrawablesRelativeWithIntrinsicBounds(R.drawable.display, 0,
+                    if (device.audioOnly) 0 else R.drawable.chevron, 0)
                 compoundDrawablePadding = space * 2 / 3
                 setPadding(0, space * 3 / 4, 0, space * 3 / 4)
                 minHeight = space * 3
-                setOnClickListener { state.select(index) }
+                if (device.audioOnly) {
+                    isEnabled = false
+                    alpha = 0.65f
+                } else setOnClickListener { state.select(index) }
             }, MATCH_PARENT, WRAP_CONTENT)
             addDivider(content)
         }

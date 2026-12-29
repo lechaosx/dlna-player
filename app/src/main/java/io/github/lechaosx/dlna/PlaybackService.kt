@@ -32,10 +32,16 @@ sealed interface Playback {
     data class Pick(
         val test: Boolean,
         val title: String? = null,
-        val devices: List<String> = emptyList(),
+        val devices: List<Device> = emptyList(),
         val searching: Boolean = true,
-        val select: (Int) -> Unit = {},
-    ) : Playback
+        val onSelect: (Int) -> Unit = {},
+    ) : Playback {
+        data class Device(val name: String, val audioOnly: Boolean)
+
+        fun select(index: Int) {
+            if (!devices[index].audioOnly) onSelect(index)
+        }
+    }
     data class Starting(val name: String) : Playback
     data class Playing(
         val title: String,
@@ -48,6 +54,7 @@ sealed interface Playback {
         val message: String,
         val source: Intent? = null,
         val hint: String? = null,
+        val action: String = "Retry",
     ) : Playback
     data object Finished : Playback
 }
@@ -250,11 +257,11 @@ class PlaybackService : Service() {
                 }
                 val reason = (e as? RendererFault)?.code?.let { "UPnP $it" } ?: e.javaClass.simpleName
                 Log.w("DLNA", "$stage failed: $reason")
-                Playback.Failure(when {
-                    e is RendererFault -> "Device rejected the playback request"
-                    status.value is Playback.Playing -> "Lost connection to the device"
-                    else -> "Couldn’t connect to the device"
-                })
+                when {
+                    e is RendererFault -> videoRejected(e.code)
+                    status.value is Playback.Playing -> Playback.Failure("Lost connection to the device")
+                    else -> Playback.Failure("Couldn’t connect to the device")
+                }
             }
             withContext(Dispatchers.Main.immediate) {
                 if (commands !== controls) return@withContext
@@ -275,17 +282,27 @@ class PlaybackService : Service() {
         return START_NOT_STICKY
     }
 
+    private fun videoRejected(code: Int? = null) = Playback.Failure(
+        if (code == 704 || code == 714) "This device can’t play this video format"
+        else "This device couldn’t play the video",
+        action = "Choose another device",
+    )
+
     private suspend fun cast(intent: Intent, controls: PlaybackControls): Playback {
         val network = getSystemService(ConnectivityManager::class.java)
         val local = network.getLinkProperties(network.activeNetwork)?.linkAddresses
             ?.map { it.address }?.filterIsInstance<Inet4Address>()?.firstOrNull()
             ?: return Playback.Failure("Connect to your device’s Wi-Fi network")
         val source = intent.dataString
+        var foundDevices = false
         val tv = chooseTV(discover(local, control), picker(intent), control.dispatcher::cancelAll) { next ->
+            foundDevices = true
             withContext(Dispatchers.Main.immediate) {
                 if (commands === controls) status.value = next
             }
-        } ?: return Playback.Failure("No devices found", hint = getString(R.string.check_wifi))
+        } ?: return if (foundDevices) {
+            Playback.Failure("Only audio devices found", hint = "Turn on a device that can play video, then try again.")
+        } else Playback.Failure("No devices found", hint = getString(R.string.check_wifi))
         withContext(Dispatchers.Main.immediate) {
             if (commands !== controls) throw CancellationException()
             connecting(Playback.Starting(tv.name), "Connecting to ${tv.name}…")
@@ -332,7 +349,7 @@ class PlaybackService : Service() {
                 val finished = tv.monitor(controls.commands, controls::completed, controls::report)
                 return when {
                     proxy.sourceState() == StreamProxy.Source.FAILED -> Playback.Failure("Video source unavailable")
-                    !finished -> Playback.Failure("Device couldn’t play this video")
+                    !finished -> videoRejected()
                     else -> Playback.Finished
                 }
             } finally {
@@ -360,7 +377,7 @@ internal suspend fun chooseTV(
 ): DlnaRenderer? = coroutineScope {
     val devices = mutableListOf<DlnaRenderer>()
     val selection = CompletableDeferred<Int>()
-    var picker = initial.copy(select = { selection.complete(it) })
+    var picker = initial.copy(onSelect = { selection.complete(it) })
     val replies = candidates.produceIn(this)
     while (true) {
         val tv = select<DlnaRenderer?> {
@@ -369,11 +386,11 @@ internal suspend fun chooseTV(
         } ?: break
         if (devices.any { it.id == tv.id }) continue
         devices.add(tv)
-        picker = picker.copy(devices = picker.devices + tv.name)
+        picker = picker.copy(devices = picker.devices + Playback.Pick.Device(tv.name, tv.audioOnly))
         show(picker)
     }
     replies.cancel()
-    if (devices.isEmpty()) return@coroutineScope null
+    if (devices.all { it.audioOnly }) return@coroutineScope null
     if (selection.isCompleted) cancelProbes() else show(picker.copy(searching = false))
     devices[selection.await()]
 }

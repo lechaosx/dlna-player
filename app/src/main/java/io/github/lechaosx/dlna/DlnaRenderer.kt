@@ -22,6 +22,7 @@ import org.xml.sax.SAXException
 internal class RendererFault(val code: Int?) : IOException("HTTP 500")
 
 private val time = Regex("""(\d{1,6}):([0-5]\d):([0-5]\d)(?:\.(\d+))?""")
+private val audioMime = Regex("audio/[a-zA-Z0-9.+_-]+(;.+)?", RegexOption.IGNORE_CASE)
 
 private fun String.milliseconds(): Long? {
     val (hours, minutes, seconds, fraction) = time.matchEntire(this)?.destructured ?: return null
@@ -71,7 +72,7 @@ fun rendererFrom(reply: String, host: InetAddress, client: OkHttpClient): DlnaRe
         return null
     }
     return DlnaRenderer(root.value("friendlyName") ?: location.host, root.value("UDN") ?: location.host,
-        host, client, find("AVTransport") ?: return null, find("RenderingControl"))
+        host, client, find("AVTransport") ?: return null, find("RenderingControl"), find("ConnectionManager"))
 }
 
 class DlnaRenderer(
@@ -81,10 +82,25 @@ class DlnaRenderer(
     private val client: OkHttpClient,
     private val transport: Service,
     private val rendering: Service? = null,
+    connectionManager: Service? = null,
 ) {
     data class Service(val type: String, val endpoint: HttpUrl)
 
     private val telemetry = client.newBuilder().callTimeout(1, TimeUnit.SECONDS).build()
+
+    val audioOnly = connectionManager?.let { service ->
+        try {
+            val sink = telemetry.command("GetProtocolInfo", service = service).value("Sink")
+            sink?.split(',')?.all { entry ->
+                val fields = entry.trim().split(':', limit = 4)
+                fields.size == 4 && fields.none { it.isBlank() } &&
+                    fields[0].equals("http-get", ignoreCase = true) &&
+                    fields[2].matches(audioMime)
+            }
+        } catch (_: IOException) {
+            false
+        }
+    } == true
 
     // The TV can buffer a stream before acknowledging a transport change.
     private val startup = client.newBuilder()
@@ -94,11 +110,12 @@ class DlnaRenderer(
 
     private fun OkHttpClient.command(action: String, arguments: String = "", service: Service = transport): Element {
         val (type, endpoint) = service
+        val instance = if (action == "GetProtocolInfo") "" else "<InstanceID>0</InstanceID>"
         val envelope = """
             <s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"
                 s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">
               <s:Body><u:$action xmlns:u="$type">
-                <InstanceID>0</InstanceID>$arguments
+                $instance$arguments
               </u:$action></s:Body>
             </s:Envelope>
         """.trimIndent()

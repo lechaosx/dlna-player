@@ -27,6 +27,52 @@ class CastingTest {
 
     @After fun shutdown() = server.stop(0)
 
+    @Test fun onlyExplicitAudioSinksBlockSelection() = runTest {
+        val description = """
+            <root><friendlyName>Receiver</friendlyName>
+              <service><serviceType>urn:schemas-upnp-org:service:AVTransport:1</serviceType>
+                <controlURL>/transport</controlURL></service>
+              <service><serviceType>urn:schemas-upnp-org:service:ConnectionManager:1</serviceType>
+                <controlURL>/capabilities</controlURL></service>
+            </root>
+        """.trimIndent().toByteArray()
+        server.createContext("/device") { exchange ->
+            exchange.sendResponseHeaders(200, description.size.toLong())
+            exchange.responseBody.use { it.write(description) }
+        }
+        var sink = ""
+        server.createContext("/capabilities") { exchange ->
+            val action = exchange.requestHeaders.getFirst("SOAPAction")
+            val body = exchange.requestBody.bufferedReader().readText()
+            val supported = action == "\"urn:schemas-upnp-org:service:ConnectionManager:1#GetProtocolInfo\"" &&
+                "InstanceID" !in body && sink != "error"
+            val xml = "<Envelope><Source>http-get:*:video/mp4:*</Source><Sink>$sink</Sink></Envelope>".toByteArray()
+            exchange.sendResponseHeaders(if (supported) 200 else 500, xml.size.toLong())
+            exchange.responseBody.use { it.write(xml) }
+        }
+        val fallback = DlnaRenderer("Display", "2", host, client, transport)
+        val audio = "http-get:*:audio/mpeg:*,http-get:*:audio/L16;rate=44100;channels=2:*"
+        for (report in listOf(audio, "$audio,http-get:*:video/mp4:*", "$audio,http-get:*:*:*",
+            "$audio,http-get:*:application/octet-stream:*", "$audio,bad", "http-get:*:audio/mpeg", "", "error")) {
+            sink = report
+            val receiver = requireNotNull(rendererFrom("Location: $base/device", host, client))
+            for (test in listOf(false, true)) {
+                if (report == audio) {
+                    kotlinx.coroutines.withTimeout(1000) {
+                        assertNull(chooseTV(flowOf(receiver), Playback.Pick(test)) { it.select(0) })
+                    }
+                }
+                val chosen = chooseTV(flowOf(receiver, fallback), Playback.Pick(test)) { picker ->
+                    if (!picker.searching) {
+                        picker.select(0)
+                        picker.select(1)
+                    }
+                }
+                assertSame(report, if (report == audio) fallback else receiver, chosen)
+            }
+        }
+    }
+
     @Test fun pickerTitleUsesTheSuppliedTitleOrReadableVideoFilename() {
         assertEquals("Čas", videoTitle(" Čas ", "Movie.mkv"))
         assertEquals("Movie", videoTitle("https://example.com/token", "Movie.mkv"))
@@ -58,7 +104,7 @@ class CastingTest {
         }
         assertSame(first, chosen)
         assertEquals(0L, testScheduler.currentTime)
-        assertEquals(listOf(listOf("First")), screens.map { it.devices })
+        assertEquals(listOf(listOf("First")), screens.map { picker -> picker.devices.map { it.name } })
         assertTrue(screens.single().searching)
     }
 
@@ -72,7 +118,7 @@ class CastingTest {
         }
         assertSame(second, chosen)
         assertEquals(listOf(listOf("First"), listOf("First", "Second"), listOf("First", "Second")),
-            screens.map { it.devices })
+            screens.map { picker -> picker.devices.map { it.name } })
         assertEquals(listOf(true, true, false), screens.map { it.searching })
         assertTrue(screens.all { it.test })
         assertNull(chooseTV(emptyFlow(), Playback.Pick(true)) { fail() })

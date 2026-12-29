@@ -1,6 +1,7 @@
 <resources>
     <string name="app_name">DLNA Player</string>
     <string name="choose_tv">Choose a device</string>
+    <string name="audio_only">%1$s\nAudio only</string>
     <string name="search_devices">Searching for devices…</string>
     <string name="test_connection">Test connection</string>
     <string name="pick_test_tv">Select a device to play a one-minute test video.</string>
