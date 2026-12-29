@@ -1,11 +1,11 @@
 <resources>
     <string name="app_name">DLNA Player</string>
-    <string name="choose_tv">Choose a TV</string>
+    <string name="choose_tv">Choose a device</string>
+    <string name="search_devices">Searching for devices…</string>
     <string name="test_connection">Test connection</string>
-    <string name="pick_test_tv">Tap a TV to play a one-minute test clip.</string>
-    <string name="pick_video_tv">Tap a TV to play your video.</string>
+    <string name="pick_test_tv">Select a device to play a one-minute test video.</string>
     <string name="external_player_hint">Choose <b>DLNA Player</b> as the external player in your video app.</string>
-    <string name="check_wifi">Turn on your TV and make sure it’s connected to the same network as your phone.</string>
+    <string name="check_wifi">Turn on your device and make sure it’s connected to the same network as your phone.</string>
     <string name="stop">Stop</string>
     <string name="back_10">Back 10 seconds</string>
     <string name="forward_10">Forward 10 seconds</string>

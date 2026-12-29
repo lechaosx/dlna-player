@@ -59,6 +59,7 @@ class PlaybackActivity : Activity() {
     private var observer: Job? = null
     private var inTestPicker = false
     private var testBack: OnBackInvokedCallback? = null
+    private var updatePicker: ((Playback.Pick) -> Boolean)? = null
     private var updateControls: ((Playback.Playing) -> Unit)? = null
     private var ticker: Job? = null
     private var started = false
@@ -99,7 +100,7 @@ class PlaybackActivity : Activity() {
 
     private fun leaveTestPicker() {
         val state = PlaybackService.playback.value
-        if (state is Playback.Searching && state.test || state is Playback.Pick && state.test) stopCasting()
+        if (state is Playback.Pick && state.test) stopCasting()
         showHome()
     }
 
@@ -125,7 +126,7 @@ class PlaybackActivity : Activity() {
     override fun onRequestPermissionsResult(code: Int, permissions: Array<out String>, results: IntArray) {
         super.onRequestPermissionsResult(code, permissions, results)
         if (Build.VERSION.SDK_INT >= 37 && checkSelfPermission(ACCESS_LOCAL_NETWORK) != PERMISSION_GRANTED) {
-            render(Playback.Failure("Allow local network access to find your TV"))
+            render(Playback.Failure("Allow local network access to find devices"))
         } else {
             startCasting()
         }
@@ -161,6 +162,8 @@ class PlaybackActivity : Activity() {
         ticker?.cancel()
         if (state is Playback.Playing) updateControls?.let { return it(state) }
         updateControls = null
+        if (state is Playback.Pick && updatePicker?.invoke(state) == true) return
+        updatePicker = null
         val space = (24 * resources.displayMetrics.density).toInt()
         val content = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -201,7 +204,6 @@ class PlaybackActivity : Activity() {
             }, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { topMargin = space / 2 })
         }
         inTestPicker = when (state) {
-            is Playback.Searching -> state.test
             is Playback.Pick -> state.test
             is Playback.Failure -> (state.source ?: intent).data == null
             else -> false
@@ -215,7 +217,7 @@ class PlaybackActivity : Activity() {
         content.addView(ImageView(this).apply {
             setImageResource(R.drawable.tv)
             if (state == null) layoutParams = LinearLayout.LayoutParams(space * 5, space * 5)
-            val waiting = state is Playback.Searching || state is Playback.Starting
+            val waiting = state is Playback.Starting
             if (waiting && ValueAnimator.areAnimatorsEnabled()) {
                 startAnimation(AlphaAnimation(1f, 0.3f).apply {
                     duration = 1100
@@ -242,12 +244,11 @@ class PlaybackActivity : Activity() {
                     setCompoundDrawablesRelativeWithIntrinsicBounds(R.drawable.display, 0, 0, 0)
                     compoundDrawablePadding = space / 2
                     setOnClickListener {
-                        setIntent(Intent(Intent.ACTION_MAIN).putExtra(Intent.EXTRA_TITLE, "TV connection test"))
+                        setIntent(Intent(Intent.ACTION_MAIN).putExtra(Intent.EXTRA_TITLE, "DLNA connection test"))
                         requestCast()
                     }
                 }, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { topMargin = space * 3 })
             }
-            is Playback.Searching -> title("Searching for TVs…")
             is Playback.Pick -> return showPicker(state, space)
             is Playback.Starting -> title("Connecting to ${state.name}…")
             is Playback.Playing -> {
@@ -386,21 +387,44 @@ class PlaybackActivity : Activity() {
             compoundDrawablePadding = space / 3
             gravity = Gravity.CENTER_VERTICAL
         })
+        val subtitle = if (state.test) getString(R.string.pick_test_tv) else state.title
         content.addView(TextView(this).apply {
             setText(R.string.choose_tv)
             textSize = 44f
             typeface = resources.getFont(R.font.big_shoulders_bold)
             setTextColor(getColor(R.color.cream))
-            setPadding(0, space * 3 / 2, 0, space / 3)
+            setPadding(0, space * 3 / 2, 0, if (subtitle != null) space / 3 else space)
             if (Build.VERSION.SDK_INT >= 28) isAccessibilityHeading = true
         })
-        content.addView(TextView(this).apply {
-            setText(if (state.test) R.string.pick_test_tv else R.string.pick_video_tv)
+        if (subtitle != null) content.addView(TextView(this).apply {
+            text = subtitle
+            maxLines = 2
+            ellipsize = android.text.TextUtils.TruncateAt.END
             textSize = 17f
             setTextColor(getColor(R.color.teal))
             setPadding(0, 0, 0, space * 3 / 2)
         })
-        addDevices(content, state, space)
+        val rows = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        content.addView(rows, MATCH_PARENT, WRAP_CONTENT)
+        addDivider(rows)
+        val search = TextView(this).apply {
+            setText(R.string.search_devices)
+            textSize = 16f
+            setTextColor(getColor(R.color.teal))
+            setPadding(0, space, 0, 0)
+        }
+        content.addView(search)
+        var current = state
+        addDevices(rows, state, space, 0)
+        search.visibility = if (state.searching) View.VISIBLE else View.GONE
+        updatePicker = update@{ picker ->
+            if (current.test != picker.test || current.title != picker.title ||
+                current.devices.isNotEmpty() && current.select !== picker.select) return@update false
+            addDevices(rows, picker, space, current.devices.size)
+            current = picker
+            search.visibility = if (picker.searching) View.VISIBLE else View.GONE
+            true
+        }
         showDeviceList(content)
     }
 
@@ -422,11 +446,10 @@ class PlaybackActivity : Activity() {
         }, MATCH_PARENT, resources.displayMetrics.density.toInt().coerceAtLeast(1))
     }
 
-    private fun addDevices(content: LinearLayout, state: Playback.Pick, space: Int) {
-        addDivider(content)
-        state.devices.forEachIndexed { index, name ->
+    private fun addDevices(content: LinearLayout, state: Playback.Pick, space: Int, shown: Int) {
+        for (index in shown until state.devices.size) {
             content.addView(Button(this, null, android.R.attr.borderlessButtonStyle).apply {
-                text = name
+                text = state.devices[index]
                 isAllCaps = false
                 isSingleLine = false
                 textSize = 17f
@@ -445,7 +468,7 @@ class PlaybackActivity : Activity() {
     override fun onDestroy() {
         if (isFinishing && observer != null) {
             val state = PlaybackService.playback.value
-            if (state is Playback.Searching || state is Playback.Pick) stopCasting()
+            if (state is Playback.Pick) stopCasting()
         }
         scope.cancel()
         super.onDestroy()

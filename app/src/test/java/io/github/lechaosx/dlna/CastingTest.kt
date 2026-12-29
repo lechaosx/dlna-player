@@ -9,6 +9,9 @@ import okhttp3.OkHttpClient
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.launch
 import org.junit.After
 import org.junit.Assert.*
@@ -23,6 +26,57 @@ class CastingTest {
         okhttp3.Request.Builder().url("$base/transport").build().url)
 
     @After fun shutdown() = server.stop(0)
+
+    @Test fun pickerTitleUsesTheSuppliedTitleOrReadableVideoFilename() {
+        assertEquals("Čas", videoTitle(" Čas ", "Movie.mkv"))
+        assertEquals("Movie", videoTitle("https://example.com/token", "Movie.mkv"))
+        assertEquals("My Clip", videoTitle(null, "My Clip.MP4"))
+        assertNull(videoTitle(null, "0"))
+        assertNull(videoTitle(null, "0123456789abcdef0123456789abcdef.mp4"))
+    }
+
+    @Test fun discoveryErrorIsCaughtByTheCaller() = runTest {
+        val failure = java.io.IOException("No network")
+        val caught = runCatching {
+            chooseTV(flow { throw failure }, Playback.Pick(false)) { fail() }
+        }
+        assertTrue(caught.exceptionOrNull() is java.io.IOException)
+        assertEquals(failure.message, caught.exceptionOrNull()?.message)
+    }
+
+    @Test fun canSelectFirstTVWhileOtherRepliesArePending() = runTest {
+        val first = DlnaRenderer("First", "1", host, client, transport)
+        val candidates = flow {
+            emit(first)
+            delay(2000)
+            emit(DlnaRenderer("Late", "2", host, client, transport))
+        }
+        val screens = mutableListOf<Playback.Pick>()
+        val chosen = chooseTV(candidates, Playback.Pick(false)) { picker ->
+            screens.add(picker)
+            picker.select(0)
+        }
+        assertSame(first, chosen)
+        assertEquals(0L, testScheduler.currentTime)
+        assertEquals(listOf(listOf("First")), screens.map { it.devices })
+        assertTrue(screens.single().searching)
+    }
+
+    @Test fun appendsUniqueTVsAndKeepsThemSelectableAfterSearch() = runTest {
+        val first = DlnaRenderer("First", "1", host, client, transport)
+        val second = DlnaRenderer("Second", "2", host, client, transport)
+        val screens = mutableListOf<Playback.Pick>()
+        val chosen = chooseTV(flowOf(first, first, second), Playback.Pick(true)) { picker ->
+            screens.add(picker)
+            if (!picker.searching) picker.select(1)
+        }
+        assertSame(second, chosen)
+        assertEquals(listOf(listOf("First"), listOf("First", "Second"), listOf("First", "Second")),
+            screens.map { it.devices })
+        assertEquals(listOf(true, true, false), screens.map { it.searching })
+        assertTrue(screens.all { it.test })
+        assertNull(chooseTV(emptyFlow(), Playback.Pick(true)) { fail() })
+    }
 
     @Test fun connectionTestSupportsPlaybackAndSeekingWithoutAnOriginServer() {
         val clip = "test video".toByteArray()

@@ -23,11 +23,19 @@ import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.produceIn
+import kotlinx.coroutines.selects.select
 import okhttp3.OkHttpClient
 
 sealed interface Playback {
-    data class Searching(val test: Boolean) : Playback
-    data class Pick(val devices: List<String>, val test: Boolean, val select: (Int) -> Unit) : Playback
+    data class Pick(
+        val test: Boolean,
+        val title: String? = null,
+        val devices: List<String> = emptyList(),
+        val searching: Boolean = true,
+        val select: (Int) -> Unit = {},
+    ) : Playback
     data class Starting(val name: String) : Playback
     data class Playing(
         val title: String,
@@ -61,8 +69,13 @@ class PlaybackService : Service() {
         private val status = MutableStateFlow<Playback>(Playback.Finished)
         val playback = status.asStateFlow()
 
+        private fun picker(source: Intent) = Playback.Pick(
+            test = source.data == null,
+            title = videoTitle(source.getStringExtra(Intent.EXTRA_TITLE), source.data?.lastPathSegment.orEmpty()),
+        )
+
         fun start(context: Context, source: Intent) {
-            status.value = Playback.Searching(source.data == null)
+            status.value = picker(source)
             context.startForegroundService(Intent(context, PlaybackService::class.java)
                 .putExtra(Intent.EXTRA_TITLE, source.getStringExtra(Intent.EXTRA_TITLE))
                 .setDataAndType(source.data, source.type))
@@ -218,7 +231,7 @@ class PlaybackService : Service() {
             val manager = getSystemService(NotificationManager::class.java)
             manager.cancel(2)
             manager.createNotificationChannel(NotificationChannel("tv", "Playback", NotificationManager.IMPORTANCE_LOW))
-            connecting(Playback.Searching(intent.data == null), "Searching for TVs…")
+            connecting(picker(intent), getString(R.string.choose_tv))
         }
         session = scope.launch {
             if (!wasStopping) control.dispatcher.cancelAll()
@@ -233,14 +246,14 @@ class PlaybackService : Service() {
                 val stage = when (status.value) {
                     is Playback.Starting -> "Starting playback"
                     is Playback.Playing -> "Monitoring playback"
-                    else -> "Discovering TVs"
+                    else -> "Discovering devices"
                 }
                 val reason = (e as? RendererFault)?.code?.let { "UPnP $it" } ?: e.javaClass.simpleName
                 Log.w("DLNA", "$stage failed: $reason")
                 Playback.Failure(when {
-                    e is RendererFault -> "TV rejected the playback request"
-                    status.value is Playback.Playing -> "Lost connection to the TV"
-                    else -> "Couldn’t connect to the TV"
+                    e is RendererFault -> "Device rejected the playback request"
+                    status.value is Playback.Playing -> "Lost connection to the device"
+                    else -> "Couldn’t connect to the device"
                 })
             }
             withContext(Dispatchers.Main.immediate) {
@@ -266,17 +279,17 @@ class PlaybackService : Service() {
         val network = getSystemService(ConnectivityManager::class.java)
         val local = network.getLinkProperties(network.activeNetwork)?.linkAddresses
             ?.map { it.address }?.filterIsInstance<Inet4Address>()?.firstOrNull()
-            ?: return Playback.Failure("Connect to your TV’s Wi-Fi network")
-        val devices = discover(local, control)
-        if (devices.isEmpty()) {
-            return Playback.Failure("No TV found", hint = getString(R.string.check_wifi))
-        }
+            ?: return Playback.Failure("Connect to your device’s Wi-Fi network")
         val source = intent.dataString
-        val selection = CompletableDeferred<Int>()
-        val picker = Playback.Pick(devices.map { it.name }, test = source == null) { selection.complete(it) }
-        connecting(picker, "Choose a TV")
-        val tv = devices[selection.await()]
-        connecting(Playback.Starting(tv.name), "Connecting to ${tv.name}…")
+        val tv = chooseTV(discover(local, control), picker(intent), control.dispatcher::cancelAll) { next ->
+            withContext(Dispatchers.Main.immediate) {
+                if (commands === controls) status.value = next
+            }
+        } ?: return Playback.Failure("No devices found", hint = getString(R.string.check_wifi))
+        withContext(Dispatchers.Main.immediate) {
+            if (commands !== controls) throw CancellationException()
+            connecting(Playback.Starting(tv.name), "Connecting to ${tv.name}…")
+        }
         val client = if (source == null) testVideoClient(resources.openRawResource(R.raw.tv_test).use { it.readBytes() })
             else OkHttpClient.Builder().readTimeout(0, TimeUnit.SECONDS).build()
         val title = intent.getStringExtra(Intent.EXTRA_TITLE)
@@ -319,7 +332,7 @@ class PlaybackService : Service() {
                 val finished = tv.monitor(controls.commands, controls::completed, controls::report)
                 return when {
                     proxy.sourceState() == StreamProxy.Source.FAILED -> Playback.Failure("Video source unavailable")
-                    !finished -> Playback.Failure("TV couldn’t play this video")
+                    !finished -> Playback.Failure("Device couldn’t play this video")
                     else -> Playback.Finished
                 }
             } finally {
@@ -337,4 +350,30 @@ class PlaybackService : Service() {
         media.release()
         super.onDestroy()
     }
+}
+
+internal suspend fun chooseTV(
+    candidates: Flow<DlnaRenderer>,
+    initial: Playback.Pick,
+    cancelProbes: () -> Unit = {},
+    show: suspend (Playback.Pick) -> Unit,
+): DlnaRenderer? = coroutineScope {
+    val devices = mutableListOf<DlnaRenderer>()
+    val selection = CompletableDeferred<Int>()
+    var picker = initial.copy(select = { selection.complete(it) })
+    val replies = candidates.produceIn(this)
+    while (true) {
+        val tv = select<DlnaRenderer?> {
+            selection.onAwait { null }
+            replies.onReceiveCatching { it.getOrNull() }
+        } ?: break
+        if (devices.any { it.id == tv.id }) continue
+        devices.add(tv)
+        picker = picker.copy(devices = picker.devices + tv.name)
+        show(picker)
+    }
+    replies.cancel()
+    if (devices.isEmpty()) return@coroutineScope null
+    if (selection.isCompleted) cancelProbes() else show(picker.copy(searching = false))
+    devices[selection.await()]
 }

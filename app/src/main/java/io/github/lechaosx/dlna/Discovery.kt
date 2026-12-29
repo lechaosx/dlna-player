@@ -9,9 +9,8 @@ import java.net.InetSocketAddress
 import java.net.SocketTimeoutException
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.TimeSource
-import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
-import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.ensureActive
 import okhttp3.OkHttpClient
 
@@ -24,9 +23,9 @@ private val search = listOf(
     "", "",
 ).joinToString("\r\n").toByteArray()
 
-suspend fun Context.discover(local: InetAddress, client: OkHttpClient) = coroutineScope {
+fun Context.discover(local: InetAddress, client: OkHttpClient) = channelFlow {
     val lock = getSystemService(WifiManager::class.java).createMulticastLock("dlna")
-    val replies = mutableMapOf<InetAddress, String>()
+    val seen = mutableSetOf<InetAddress>()
     lock.acquire()
     try {
         DatagramSocket(InetSocketAddress(local, 0)).use { socket ->
@@ -37,19 +36,21 @@ suspend fun Context.discover(local: InetAddress, client: OkHttpClient) = corouti
             while (deadline.hasNotPassedNow()) {
                 ensureActive()
                 val packet = DatagramPacket(buffer, buffer.size)
-                socket.soTimeout = (-deadline.elapsedNow()).inWholeMilliseconds.toInt().coerceAtLeast(1)
+                socket.soTimeout = (-deadline.elapsedNow()).inWholeMilliseconds.toInt().coerceIn(1, 100)
                 try {
                     socket.receive(packet)
                 } catch (_: SocketTimeoutException) {
-                    break
+                    continue
                 }
-                replies[packet.address] = String(buffer, 0, packet.length)
+                val address = packet.address
+                if (!seen.add(address)) continue
+                val reply = String(buffer, 0, packet.length)
+                launch {
+                    runCatching { rendererFrom(reply, address, client) }.getOrNull()?.let { send(it) }
+                }
             }
         }
     } finally {
         lock.release()
     }
-    replies.map { (address, reply) ->
-        async { runCatching { rendererFrom(reply, address, client) }.getOrNull() }
-    }.awaitAll().filterNotNull().distinctBy { it.id }
 }

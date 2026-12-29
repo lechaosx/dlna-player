@@ -63,6 +63,22 @@ private fun filename(disposition: String): String? {
 private fun String.cleanTitle() = filterNot { it.isISOControl() || it == '\uFFFE' || it == '\uFFFF' }
     .trim().take(200).dropLastWhile { it.isHighSurrogate() }.ifBlank { null }
 
+private val formats = mapOf(
+    "mp4" to "video/mp4", "mkv" to "video/x-matroska", "avi" to "video/x-msvideo",
+    "webm" to "video/webm", "ts" to "video/mp2t", "mpg" to "video/mpeg",
+)
+
+private fun fileTitle(filename: String): String? {
+    val name = filename.substringAfterLast('/').substringAfterLast('\\').substringBeforeLast('.')
+    if (name.matches(Regex("[a-zA-Z0-9_-]{24,}")) || name.none { it.isLetter() }) return null
+    return name.cleanTitle()
+}
+
+internal fun videoTitle(title: String?, leaf: String, disposition: () -> String? = { null }): String? =
+    title?.cleanTitle()?.takeUnless { "://" in it || it.startsWith("magnet:", true) }
+        ?: disposition()?.let(::filename)?.let(::fileTitle)
+        ?: leaf.takeIf { it.substringAfterLast('.', "").lowercase() in formats }?.let(::fileTitle)
+
 class StreamProxy(
     local: InetAddress,
     private val tv: InetAddress,
@@ -90,20 +106,14 @@ class StreamProxy(
     }).build()
 
     private val upstream = Request.Builder().url(source).header("Accept-Encoding", "identity").build()
-    private val formats = mapOf(
-        "mp4" to "video/mp4", "mkv" to "video/x-matroska", "avi" to "video/x-msvideo",
-        "webm" to "video/webm", "ts" to "video/mp2t", "mpg" to "video/mpeg",
-    )
     private val leaf = upstream.url.pathSegments.last()
     private val extension = leaf.substringAfterLast('.', "").lowercase()
     private val knownType = formats[extension] ?: type?.takeIf { it in formats.values }
-    private val supplied = title?.cleanTitle()?.takeUnless { "://" in it || it.startsWith("magnet:", true) }
     private val headers by lazy { probe() }
     val features get() = if (headers?.get("Accept-Ranges").equals("bytes", true)) BYTE_SEEK else "*"
     val mime = knownType ?: headers?.get("Content-Type")?.substringBefore(';')?.trim()?.lowercase()
         ?.takeIf { it in formats.values } ?: "video/mp4"
-    val title = supplied ?: headers?.get("Content-Disposition")?.let(::filename)?.let(::fileTitle)
-        ?: leaf.takeIf { extension in formats }?.let(::fileTitle) ?: "Video"
+    val title = videoTitle(title, leaf) { headers?.get("Content-Disposition") } ?: "Video"
     private val path = "/${UUID.randomUUID()}/video.${formats.entries.first { it.value == mime }.key}"
 
     init {
@@ -144,12 +154,6 @@ class StreamProxy(
                 }
             }
         }
-    }
-
-    private fun fileTitle(filename: String): String? {
-        val name = filename.substringAfterLast('/').substringAfterLast('\\').substringBeforeLast('.')
-        if (name.matches(Regex("[a-zA-Z0-9_-]{24,}")) || name.none { it.isLetter() }) return null
-        return name.cleanTitle()
     }
 
     private fun probe(): Headers? = try {
