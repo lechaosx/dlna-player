@@ -186,7 +186,8 @@ class PlaybackActivity : Activity() {
             else -> false
         }
         content.addView(ImageView(this).apply {
-            setImageResource(if (landing) R.drawable.video_route else R.drawable.tv)
+            setImageResource(R.drawable.tv)
+            if (landing) layoutParams = LinearLayout.LayoutParams(space * 5, space * 5)
             val waiting = state is Playback.Searching && !landing || state is Playback.Starting
             if (waiting && ValueAnimator.areAnimatorsEnabled()) {
                 startAnimation(AlphaAnimation(1f, 0.3f).apply {
@@ -198,21 +199,25 @@ class PlaybackActivity : Activity() {
         })
         if (landing) {
             content.gravity = Gravity.CENTER_HORIZONTAL
-            title(getString(R.string.start_video))
+            val spacing = (resources.configuration.screenHeightDp * resources.displayMetrics.density / 7).toInt()
+            content.setPadding(space, spacing, space, space)
+            title(getString(R.string.app_name))
             content.addView(TextView(this).apply {
                 setText(R.string.external_player_hint)
                 textSize = 17f
                 setTextColor(getColor(R.color.cream))
                 gravity = Gravity.CENTER
                 setLineSpacing(0f, 1.15f)
+                setPadding(0, 0, 0, spacing)
             })
+            addDivider(content)
             content.addView(TextView(this).apply {
                 setText(R.string.test_connection)
-                textSize = 26f
+                textSize = 22f
                 setTextColor(getColor(R.color.cream))
                 typeface = resources.getFont(R.font.big_shoulders_bold)
                 gravity = Gravity.CENTER
-                setPadding(0, space * 3, 0, space / 2)
+                setPadding(0, space, 0, space / 2)
                 if (Build.VERSION.SDK_INT >= 28) isAccessibilityHeading = true
             })
         }
@@ -389,14 +394,15 @@ class PlaybackActivity : Activity() {
         })
     }
 
+    private fun addDivider(content: LinearLayout) {
+        content.addView(View(this).apply {
+            setBackgroundColor(getColor(R.color.cream))
+            alpha = 0.18f
+        }, MATCH_PARENT, resources.displayMetrics.density.toInt().coerceAtLeast(1))
+    }
+
     private fun addDevices(content: LinearLayout, state: Playback.Pick, space: Int) {
-        fun divider() {
-            content.addView(View(this).apply {
-                setBackgroundColor(getColor(R.color.cream))
-                alpha = 0.18f
-            }, MATCH_PARENT, resources.displayMetrics.density.toInt().coerceAtLeast(1))
-        }
-        divider()
+        addDivider(content)
         state.devices.forEachIndexed { index, name ->
             content.addView(Button(this, null, android.R.attr.borderlessButtonStyle).apply {
                 text = name
@@ -411,7 +417,7 @@ class PlaybackActivity : Activity() {
                 minHeight = space * 3
                 setOnClickListener { state.select(index) }
             }, MATCH_PARENT, WRAP_CONTENT)
-            divider()
+            addDivider(content)
         }
     }
 
