@@ -17,12 +17,35 @@ import okhttp3.Call
 import okhttp3.EventListener
 import okhttp3.Headers
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
 import okhttp3.Request
 import okhttp3.Response as HttpResponse
+import okhttp3.ResponseBody.Companion.toResponseBody
 
 private val log = Logger.getLogger("DLNA")
 private const val BYTE_SEEK = "DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000"
 private val byteRange = Regex("""bytes \d+-\d+/(?:\d+|\*)""", RegexOption.IGNORE_CASE)
+
+internal fun testVideoClient(bytes: ByteArray) = OkHttpClient.Builder().addInterceptor { chain ->
+    val request = chain.request()
+    val response = HttpResponse.Builder().request(request).protocol(Protocol.HTTP_1_1)
+        .message("Test video").header("Content-Type", "video/mp4").header("Accept-Ranges", "bytes")
+    val range = request.header("Range")?.let { Regex("""bytes=(\d+)-(\d*)""").matchEntire(it) }
+    val start = range?.groupValues?.get(1)?.toIntOrNull() ?: 0
+    val end = (range?.groupValues?.get(2)?.toIntOrNull() ?: bytes.lastIndex).coerceAtMost(bytes.lastIndex)
+    if (start > end) {
+        response.code(416).header("Content-Range", "bytes */${bytes.size}").body(ByteArray(0).toResponseBody()).build()
+    } else {
+        if (range == null) response.code(200)
+        else response.code(206).header("Content-Range", "bytes $start-$end/${bytes.size}")
+        val data = when {
+            request.method == "HEAD" -> ByteArray(0)
+            range == null -> bytes
+            else -> bytes.copyOfRange(start, end + 1)
+        }
+        response.header("Content-Length", (end - start + 1).toString()).body(data.toResponseBody()).build()
+    }
+}.build()
 
 private fun filename(disposition: String): String? {
     val encoded = Regex("""(?i);\s*filename\*\s*=\s*UTF-8'[^']*'([^;]+)""").find(disposition)

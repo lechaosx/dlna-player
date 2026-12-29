@@ -7,6 +7,8 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Intent
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.graphics.drawable.Icon
 import android.media.MediaMetadata
 import android.media.VolumeProvider
@@ -24,6 +26,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import okhttp3.OkHttpClient
 
 sealed interface Playback {
+    data object Home : Playback
     data object Searching : Playback
     data class Pick(val devices: List<String>) : Playback
     data class Starting(val name: String) : Playback
@@ -59,6 +62,14 @@ class PlaybackService : Service() {
     private var session: Job? = null
     private var commands: Channel<Command>? = null
     private lateinit var media: MediaSession
+    private val art by lazy {
+        Bitmap.createBitmap(256, 256, Bitmap.Config.ARGB_8888).also { bitmap ->
+            requireNotNull(getDrawable(R.drawable.media_art)).apply {
+                setBounds(0, 0, bitmap.width, bitmap.height)
+                draw(Canvas(bitmap))
+            }
+        }
+    }
 
     override fun onCreate() {
         super.onCreate()
@@ -90,17 +101,20 @@ class PlaybackService : Service() {
         return Notification.Action.Builder(Icon.createWithResource(this, icon), label, pending).build()
     }
 
-    private fun notification(playing: Playback.Playing? = null, paused: Boolean = false): Notification {
+    private fun notification(title: String, description: String, paused: Boolean? = null): Notification {
+        val style = Notification.MediaStyle().setMediaSession(media.sessionToken)
+        if (paused == null) style.setShowActionsInCompactView(0) else style.setShowActionsInCompactView(0, 1)
         return Notification.Builder(this, "tv")
             .setSmallIcon(R.drawable.tv)
+            .setLargeIcon(art)
+            .setStyle(style)
             .setContentIntent(showPlayback())
-            .setContentTitle(playing?.title ?: getString(R.string.app_name))
-            .setContentText(playing?.description)
+            .setContentTitle(title)
+            .setContentText(description)
             .setOnlyAlertOnce(true)
             .setOngoing(true)
             .apply {
-                if (playing != null) {
-                    setStyle(Notification.MediaStyle().setMediaSession(media.sessionToken).setShowActionsInCompactView(0, 1))
+                if (paused != null) {
                     addAction(if (paused) action("play", "Play", android.R.drawable.ic_media_play)
                         else action("pause", "Pause", android.R.drawable.ic_media_pause))
                 }
@@ -109,16 +123,33 @@ class PlaybackService : Service() {
             .build()
     }
 
+    private fun metadata(title: String, description: String, duration: Long? = null) =
+        MediaMetadata.Builder()
+            .putString(MediaMetadata.METADATA_KEY_TITLE, title)
+            .putString(MediaMetadata.METADATA_KEY_ARTIST, description)
+            .putBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART, art)
+            .apply { duration?.let { putLong(MediaMetadata.METADATA_KEY_DURATION, it) } }
+            .build()
+
+    private fun connecting(state: Playback, description: String) {
+        status.value = state
+        val title = getString(R.string.app_name)
+        media.setMetadata(metadata(title, description))
+        media.setPlaybackState(PlaybackState.Builder()
+            .setState(PlaybackState.STATE_CONNECTING, PlaybackState.PLAYBACK_POSITION_UNKNOWN, 0f)
+            .setActions(PlaybackState.ACTION_STOP)
+            .addCustomAction(STOP, "Stop", R.drawable.stop)
+            .build())
+        media.isActive = true
+        startForeground(1, notification(title, description))
+    }
+
     private fun updateMedia(playing: Playback.Playing, state: Int, position: DlnaRenderer.Position?, metadataChanged: Boolean) {
         val paused = state == PlaybackState.STATE_PAUSED
         val toggle = if (paused) PlaybackState.ACTION_PLAY else PlaybackState.ACTION_PAUSE
         val seek = if (position != null) PlaybackState.ACTION_SEEK_TO else 0L
         if (metadataChanged) {
-            media.setMetadata(MediaMetadata.Builder()
-                .putString(MediaMetadata.METADATA_KEY_TITLE, playing.title)
-                .putString(MediaMetadata.METADATA_KEY_ARTIST, playing.description)
-                .apply { position?.let { putLong(MediaMetadata.METADATA_KEY_DURATION, it.duration) } }
-                .build())
+            media.setMetadata(metadata(playing.title, playing.description, position?.duration))
         }
         media.setPlaybackState(PlaybackState.Builder()
             .setState(state, position?.millis ?: PlaybackState.PLAYBACK_POSITION_UNKNOWN,
@@ -129,7 +160,7 @@ class PlaybackService : Service() {
         if (status.value != playing) {
             status.value = playing
             media.isActive = true
-            startForeground(1, notification(playing, paused))
+            startForeground(1, notification(playing.title, playing.description, paused))
         }
     }
 
@@ -146,7 +177,7 @@ class PlaybackService : Service() {
             val manager = getSystemService(NotificationManager::class.java)
             manager.cancel(2)
             manager.createNotificationChannel(NotificationChannel("tv", "Playback", NotificationManager.IMPORTANCE_LOW))
-            startForeground(1, notification())
+            connecting(Playback.Searching, "Searching for TVs…")
         }
         session = scope.launch {
             control.dispatcher.cancelAll()
@@ -193,7 +224,6 @@ class PlaybackService : Service() {
     }
 
     private suspend fun cast(intent: Intent, controls: Channel<Command>): Playback {
-        status.value = Playback.Searching
         val network = getSystemService(ConnectivityManager::class.java)
         val local = network.getLinkProperties(network.activeNetwork)?.linkAddresses
             ?.map { it.address }?.filterIsInstance<Inet4Address>()?.firstOrNull()
@@ -204,14 +234,16 @@ class PlaybackService : Service() {
             1 -> devices.single()
             else -> {
                 selection = CompletableDeferred()
-                status.value = Playback.Pick(devices.map { it.name })
+                connecting(Playback.Pick(devices.map { it.name }), "Choose a TV")
                 devices[selection.await()]
             }
         }
-        status.value = Playback.Starting(tv.name)
-        val client = OkHttpClient.Builder().readTimeout(0, TimeUnit.SECONDS).build()
+        connecting(Playback.Starting(tv.name), "Connecting to ${tv.name}…")
+        val source = intent.dataString
+        val client = if (source == null) testVideoClient(resources.openRawResource(R.raw.tv_test).use { it.readBytes() })
+            else OkHttpClient.Builder().readTimeout(0, TimeUnit.SECONDS).build()
         val title = intent.getStringExtra(Intent.EXTRA_TITLE)
-        StreamProxy(local, tv.address, client, requireNotNull(intent.dataString), intent.type, title).use { proxy ->
+        StreamProxy(local, tv.address, client, source ?: "http://localhost/test.mp4", intent.type, title).use { proxy ->
             val features = proxy.features
             currentCoroutineContext().ensureActive()
             try {

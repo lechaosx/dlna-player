@@ -24,6 +24,28 @@ class CastingTest {
 
     @After fun shutdown() = server.stop(0)
 
+    @Test fun connectionTestSupportsPlaybackAndSeekingWithoutAnOriginServer() {
+        val clip = "test video".toByteArray()
+        StreamProxy(host, host, testVideoClient(clip), "$base/test.mp4").use { proxy ->
+            assertTrue(proxy.features.startsWith("DLNA.ORG_OP=01;"))
+            val url = URL(proxy.url)
+            assertArrayEquals(clip, url.readBytes())
+            val head = url.openConnection() as java.net.HttpURLConnection
+            head.requestMethod = "HEAD"
+            assertEquals(clip.size, head.contentLength)
+            assertEquals("video/mp4", head.contentType)
+            fun range(bytes: String) = (url.openConnection() as java.net.HttpURLConnection).apply {
+                setRequestProperty("Range", "bytes=$bytes")
+            }
+            val partial = range("5-")
+            assertEquals(206, partial.responseCode)
+            assertEquals("bytes 5-9/10", partial.getHeaderField("Content-Range"))
+            assertEquals("video", partial.inputStream.bufferedReader().readText())
+            assertEquals("test", range("0-3").inputStream.bufferedReader().readText())
+            assertEquals(416, range("10-").responseCode)
+        }
+    }
+
     @Test fun onlyShowsWaitingDuringBlockedVideoReads() {
         java.net.ServerSocket(0, 1, host).use { origin ->
             origin.soTimeout = 3000

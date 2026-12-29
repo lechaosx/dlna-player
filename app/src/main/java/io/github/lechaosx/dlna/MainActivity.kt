@@ -26,14 +26,16 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         // A caller requesting an activity result can keep even a singleTask activity in its own task.
-        if (intent.action == Intent.ACTION_VIEW && intent.scheme in listOf("http", "https")) {
+        val playback = Intent(this, PlaybackActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        if (intent.action == Intent.ACTION_MAIN) {
+            startActivity(playback.setAction(Intent.ACTION_MAIN))
+        } else if (intent.action == Intent.ACTION_VIEW && intent.scheme in listOf("http", "https")) {
             val title = intent.getCharSequenceExtra(Intent.EXTRA_TITLE)?.takeIf { it.isNotBlank() }
                 ?: intent.getCharSequenceExtra("title")
-            startActivity(Intent(this, PlaybackActivity::class.java)
+            startActivity(playback
                 .setAction(Intent.ACTION_VIEW)
                 .setDataAndType(intent.data, intent.type)
-                .putExtra(Intent.EXTRA_TITLE, title?.toString())
-                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                .putExtra(Intent.EXTRA_TITLE, title?.toString()))
         }
         finish()
     }
@@ -61,9 +63,16 @@ class PlaybackActivity : Activity() {
 
     private fun open() {
         if (intent.action == Intent.ACTION_MAIN || intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0) {
-            observe()
+            when (PlaybackService.playback.value) {
+                Playback.Finished, is Playback.Failure -> render(Playback.Home)
+                else -> observe()
+            }
             return
         }
+        requestCast()
+    }
+
+    private fun requestCast() {
         val permissions = buildList {
             if (Build.VERSION.SDK_INT >= 37 && checkSelfPermission(ACCESS_LOCAL_NETWORK) != PERMISSION_GRANTED) {
                 add(ACCESS_LOCAL_NETWORK)
@@ -116,6 +125,15 @@ class PlaybackActivity : Activity() {
                 setPadding(0, space, 0, space)
             })
         }
+        fun description(label: String) {
+            content.addView(TextView(this).apply {
+                text = label
+                textSize = 17f
+                setTextColor(getColor(R.color.teal))
+                gravity = Gravity.CENTER
+                setPadding(0, 0, 0, space / 2)
+            })
+        }
         fun button(label: String, click: () -> Unit) {
             content.addView(Button(this).apply {
                 text = label
@@ -142,6 +160,14 @@ class PlaybackActivity : Activity() {
             }
         })
         when (state) {
+            Playback.Home -> {
+                title(getString(R.string.app_name))
+                description("Choose DLNA Player when opening a video in another app.\n\nPlay a silent test clip to check your TV connection.")
+                button("Test TV") {
+                    setIntent(Intent().putExtra(Intent.EXTRA_TITLE, "TV connection test"))
+                    requestCast()
+                }
+            }
             Playback.Searching -> title("Searching for TVs…")
             is Playback.Pick -> {
                 title("Choose a TV")
@@ -152,23 +178,17 @@ class PlaybackActivity : Activity() {
             is Playback.Starting -> title("Connecting to ${state.name}…")
             is Playback.Playing -> {
                 title(state.title)
-                content.addView(TextView(this).apply {
-                    text = state.description
-                    textSize = 17f
-                    setTextColor(getColor(R.color.teal))
-                    gravity = Gravity.CENTER
-                    setPadding(0, 0, 0, space / 2)
-                })
+                description(state.description)
             }
             is Playback.Failure -> {
                 title(state.message)
                 button("Retry") {
-                    if (state.source == null) open() else PlaybackService.start(this, state.source)
+                    if (state.source == null) requestCast() else PlaybackService.start(this, state.source)
                 }
             }
             Playback.Finished -> return finish()
         }
-        if (state !is Playback.Failure) button("Stop", ::stopCasting)
+        if (state !is Playback.Failure && state != Playback.Home) button("Stop", ::stopCasting)
         setContentView(ScrollView(this).apply {
             isFillViewport = true
             addView(content)
