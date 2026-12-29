@@ -444,44 +444,39 @@ class PlaybackActivity : Activity() {
             compoundDrawablePadding = space / 3
             gravity = Gravity.CENTER_VERTICAL
         })
-        val subtitle = if (intent.data == null) getString(R.string.pick_test_tv)
-            else videoTitle(intent.getStringExtra(Intent.EXTRA_TITLE), intent.data?.lastPathSegment.orEmpty())
         content.addView(TextView(this).apply {
             setText(R.string.choose_tv)
             textSize = 44f
             typeface = resources.getFont(R.font.big_shoulders_bold)
             setTextColor(getColor(R.color.cream))
-            setPadding(0, space * 3 / 2, 0, if (subtitle != null) space / 3 else space)
+            setPadding(0, space * 3 / 2, 0, space / 3)
             if (Build.VERSION.SDK_INT >= 28) isAccessibilityHeading = true
         })
-        if (subtitle != null) content.addView(TextView(this).apply {
-            text = subtitle
-            maxLines = 2
-            ellipsize = android.text.TextUtils.TruncateAt.END
-            textSize = 17f
-            setTextColor(getColor(R.color.teal))
-            setPadding(0, 0, 0, space * 3 / 2)
+        content.addView(TextView(this).apply {
+            setText(R.string.check_wifi)
+            textSize = 14f
+            setTextColor(getColor(R.color.cream))
+            alpha = 0.75f
+            setPadding(0, 0, 0, space)
         })
         val rows = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         content.addView(rows, MATCH_PARENT, WRAP_CONTENT)
-        val search = TextView(this).apply {
+        content.addView(TextView(this).apply {
             setText(R.string.search_devices)
             textSize = 16f
             setTextColor(getColor(R.color.teal))
             setPadding(0, space, 0, 0)
-        }
-        content.addView(search)
+        })
         picker = {
             rows.removeAllViews()
             addDivider(rows)
-            search.setText(R.string.search_devices)
-            discovery = scope.launch { searchDevices(rows, search, space) }
+            discovery = scope.launch { searchDevices(rows, space) }
         }
         showDeviceList(content)
         startDiscovery()
     }
 
-    private suspend fun searchDevices(rows: LinearLayout, search: TextView, space: Int) {
+    private suspend fun searchDevices(rows: LinearLayout, space: Int) {
         var shown = emptyList<DlnaRenderer>()
         scanDevices {
             localAddress()?.let { discover(it, probes) } ?: emptyFlow()
@@ -507,7 +502,6 @@ class PlaybackActivity : Activity() {
                     }
                 }
             }
-            search.setText(if (devices.isEmpty()) R.string.check_wifi else R.string.search_devices)
         }
     }
 

@@ -4,7 +4,6 @@
     <string name="audio_only">%1$s\nAudio only</string>
     <string name="search_devices">Searching for devices…</string>
     <string name="test_connection">Test connection</string>
-    <string name="pick_test_tv">Select a device to play a one-minute test video.</string>
     <string name="external_player_hint">Choose <b>DLNA Player</b> as the external player in your video app.</string>
     <string name="check_wifi">Turn on your device and make sure it’s connected to the same network as your phone.</string>
     <string name="stop">Stop</string>
