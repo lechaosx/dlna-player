@@ -5,4 +5,7 @@
     <string name="pick_video_tv">Tap a TV to play your video.</string>
     <string name="external_player_hint">To stream a video, open it in another app and choose DLNA Player as the external player.</string>
     <string name="check_wifi">Turn on your TV and make sure it’s connected to the same network as your phone.</string>
+    <string name="stop">Stop</string>
+    <string name="back_10">Back 10 seconds</string>
+    <string name="forward_10">Forward 10 seconds</string>
 </resources>

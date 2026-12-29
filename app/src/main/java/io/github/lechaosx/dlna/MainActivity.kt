@@ -7,8 +7,11 @@ import android.app.Activity
 import android.content.Intent
 import android.content.pm.PackageManager.PERMISSION_GRANTED
 import android.graphics.Typeface
+import android.media.session.PlaybackState
 import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
+import android.text.format.DateUtils
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
@@ -17,11 +20,15 @@ import android.view.WindowInsets
 import android.view.animation.AlphaAnimation
 import android.view.animation.Animation
 import android.widget.Button
+import android.widget.ImageButton
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
+import android.widget.SeekBar
 import android.widget.TextView
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.MainScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 
@@ -47,6 +54,9 @@ class MainActivity : Activity() {
 class PlaybackActivity : Activity() {
     private val scope = MainScope()
     private var observing = false
+    private var updateControls: ((Playback.Playing) -> Unit)? = null
+    private var ticker: Job? = null
+    private var started = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -114,7 +124,22 @@ class PlaybackActivity : Activity() {
         startService(Intent(this, PlaybackService::class.java).setAction(PlaybackService.STOP))
     }
 
+    override fun onStart() {
+        super.onStart()
+        started = true
+        (PlaybackService.playback.value as? Playback.Playing)?.let { updateControls?.invoke(it) }
+    }
+
+    override fun onStop() {
+        started = false
+        ticker?.cancel()
+        super.onStop()
+    }
+
     private fun render(state: Playback) {
+        ticker?.cancel()
+        if (state is Playback.Playing) updateControls?.let { return it(state) }
+        updateControls = null
         val space = (24 * resources.displayMetrics.density).toInt()
         val content = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -171,7 +196,8 @@ class PlaybackActivity : Activity() {
             is Playback.Starting -> title("Connecting to ${state.name}…")
             is Playback.Playing -> {
                 title(state.title)
-                description(state.description)
+                addControls(content, space)
+                updateControls?.invoke(state)
             }
             is Playback.Failure -> {
                 title(state.message)
@@ -182,11 +208,111 @@ class PlaybackActivity : Activity() {
             }
             Playback.Finished -> return finish()
         }
-        if (state is Playback.Starting || state is Playback.Playing) button("Stop", ::stopCasting)
+        if (state is Playback.Starting) button(getString(R.string.stop), ::stopCasting)
         setContentView(ScrollView(this).apply {
             isFillViewport = true
             addView(content)
         })
+    }
+
+    private fun addControls(content: LinearLayout, space: Int) {
+        val description = TextView(this).apply {
+            textSize = 17f
+            setTextColor(getColor(R.color.teal))
+            gravity = Gravity.CENTER
+            setPadding(0, 0, 0, space)
+        }
+        content.addView(description)
+        val seek = SeekBar(this).apply {
+            contentDescription = "Playback position"
+            minimumHeight = space * 2
+        }
+        content.addView(seek, MATCH_PARENT, WRAP_CONTENT)
+        val times = LinearLayout(this).apply { setPadding(space * 2 / 3, 0, space * 2 / 3, space) }
+        content.addView(times, MATCH_PARENT, WRAP_CONTENT)
+        fun time(alignment: Int) = TextView(this).apply {
+            gravity = alignment
+            setTextColor(getColor(R.color.cream))
+            fontFeatureSettings = "tnum"
+            times.addView(this, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+        }
+        val elapsed = time(Gravity.START)
+        val total = time(Gravity.END)
+        val buttons = LinearLayout(this).apply { gravity = Gravity.CENTER }
+        content.addView(buttons)
+        fun control(label: String, icon: Int, click: () -> Unit) =
+            ImageButton(this, null, android.R.attr.borderlessButtonStyle).apply {
+                contentDescription = label
+                setImageResource(icon)
+                setColorFilter(getColor(R.color.cream))
+                setOnClickListener { click() }
+                buttons.addView(this, space * 3, space * 3)
+            }
+        fun controls() = (PlaybackService.playback.value as? Playback.Playing)?.controls
+        val back = control(getString(R.string.back_10), R.drawable.back_10) {
+            controls()?.sendCustomAction(PlaybackService.BACK, null)
+        }
+        val toggle = control("Pause", R.drawable.pause) {
+            controls()?.sendCustomAction(PlaybackService.TOGGLE, null)
+        }.apply {
+            setBackgroundResource(R.drawable.toggle)
+            setColorFilter(getColor(R.color.navy))
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            setPadding(space * 2 / 3, space * 2 / 3, space * 2 / 3, space * 2 / 3)
+        }
+        val forward = control(getString(R.string.forward_10), R.drawable.forward_10) {
+            controls()?.sendCustomAction(PlaybackService.FORWARD, null)
+        }
+        content.addView(Button(this, null, android.R.attr.borderlessButtonStyle).apply {
+            text = getString(R.string.stop)
+            isAllCaps = false
+            textSize = 16f
+            setTextColor(getColor(R.color.cream))
+            setCompoundDrawablesRelativeWithIntrinsicBounds(R.drawable.stop, 0, 0, 0)
+            setOnClickListener { controls()?.stop() }
+        }, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { topMargin = space })
+        var dragging = false
+        seek.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onStartTrackingTouch(bar: SeekBar) { dragging = true }
+            override fun onProgressChanged(bar: SeekBar, progress: Int, fromUser: Boolean) {
+                elapsed.text = DateUtils.formatElapsedTime(progress.toLong())
+                if (fromUser && !dragging) controls()?.seekTo(progress * 1000L)
+            }
+            override fun onStopTrackingTouch(bar: SeekBar) {
+                dragging = false
+                ticker?.cancel()
+                controls()?.seekTo(bar.progress * 1000L)
+            }
+        })
+        updateControls = { playing ->
+            description.text = playing.description
+            val state = playing.state
+            val paused = state.state == PlaybackState.STATE_PAUSED
+            toggle.contentDescription = if (paused) "Play" else "Pause"
+            toggle.setImageResource(if (paused) R.drawable.play else R.drawable.pause)
+            val duration = playing.duration
+            val visibility = if (duration == null) View.GONE else View.VISIBLE
+            back.visibility = visibility
+            forward.visibility = visibility
+            times.visibility = visibility
+            seek.visibility = visibility
+            if (duration != null && started) {
+                seek.max = (duration / 1000).toInt()
+                total.text = DateUtils.formatElapsedTime(duration / 1000)
+                ticker = scope.launch {
+                    while (true) {
+                        val moving = state.playbackSpeed != 0f
+                        val delta = if (moving) SystemClock.elapsedRealtime() - state.lastPositionUpdateTime else 0
+                        if (!dragging) {
+                            seek.progress = ((state.position + delta) / 1000).toInt()
+                            elapsed.text = DateUtils.formatElapsedTime(seek.progress.toLong())
+                        }
+                        if (!moving) break
+                        delay(500)
+                    }
+                }
+            }
+        }
     }
 
     private fun showPicker(state: Playback.Pick, space: Int) {

@@ -12,6 +12,7 @@ import android.graphics.Canvas
 import android.graphics.drawable.Icon
 import android.media.MediaMetadata
 import android.media.VolumeProvider
+import android.media.session.MediaController
 import android.media.session.MediaSession
 import android.media.session.PlaybackState
 import android.net.ConnectivityManager
@@ -20,7 +21,6 @@ import io.github.lechaosx.dlna.DlnaRenderer.Command
 import java.net.Inet4Address
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.*
-import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import okhttp3.OkHttpClient
@@ -29,7 +29,13 @@ sealed interface Playback {
     data object Searching : Playback
     data class Pick(val devices: List<String>, val test: Boolean, val select: (Int) -> Unit) : Playback
     data class Starting(val name: String) : Playback
-    data class Playing(val title: String, val description: String) : Playback
+    data class Playing(
+        val title: String,
+        val description: String,
+        val duration: Long?,
+        val state: PlaybackState,
+        val controls: MediaController.TransportControls,
+    ) : Playback
     data class Failure(val message: String, val source: Intent? = null, val hint: String? = null) : Playback
     data object Finished : Playback
 }
@@ -37,6 +43,17 @@ sealed interface Playback {
 class PlaybackService : Service() {
     companion object {
         const val STOP = "stop"
+        const val TOGGLE = "toggle"
+        const val BACK = "back"
+        const val FORWARD = "forward"
+
+        private fun command(action: String?) = when (action) {
+            "play" -> Command.SetPaused(false)
+            "pause" -> Command.SetPaused(true)
+            BACK -> Command.Seek(-10_000, relative = true)
+            FORWARD -> Command.Seek(10_000, relative = true)
+            else -> null
+        }
         private val status = MutableStateFlow<Playback>(Playback.Finished)
         val playback = status.asStateFlow()
 
@@ -54,7 +71,8 @@ class PlaybackService : Service() {
         .callTimeout(5, TimeUnit.SECONDS)
         .build()
     private var session: Job? = null
-    private var commands: Channel<Command>? = null
+    private var stopRequested = false
+    private var commands: PlaybackControls? = null
     private lateinit var media: MediaSession
     private val art by lazy {
         Bitmap.createBitmap(256, 256, Bitmap.Config.ARGB_8888).also { bitmap ->
@@ -70,14 +88,18 @@ class PlaybackService : Service() {
         media = MediaSession(this, "DLNA")
         media.setSessionActivity(showPlayback())
         media.setCallback(object : MediaSession.Callback() {
-            override fun onPlay() { commands?.trySend(Command.PLAY) }
-            override fun onPause() { commands?.trySend(Command.PAUSE) }
-            override fun onSeekTo(pos: Long) { commands?.trySend(Command.Seek(pos)) }
+            override fun onPlay() { commands?.send(Command.SetPaused(false)) }
+            override fun onPause() { commands?.send(Command.SetPaused(true)) }
+            override fun onSeekTo(pos: Long) { commands?.send(Command.Seek(pos)) }
             override fun onStop() {
                 startService(Intent(this@PlaybackService, PlaybackService::class.java).setAction(STOP))
             }
             override fun onCustomAction(action: String, extras: android.os.Bundle?) {
-                if (action == STOP) onStop()
+                when (action) {
+                    STOP -> onStop()
+                    TOGGLE -> commands?.toggle()
+                    else -> command(action)?.let { commands?.send(it) }
+                }
             }
         })
     }
@@ -95,9 +117,13 @@ class PlaybackService : Service() {
         return Notification.Action.Builder(Icon.createWithResource(this, icon), label, pending).build()
     }
 
-    private fun notification(title: String, description: String, paused: Boolean? = null): Notification {
+    private fun notification(title: String, description: String, paused: Boolean? = null, seekable: Boolean = false): Notification {
         val style = Notification.MediaStyle().setMediaSession(media.sessionToken)
-        if (paused == null) style.setShowActionsInCompactView(0) else style.setShowActionsInCompactView(0, 1)
+        when {
+            paused == null -> style.setShowActionsInCompactView(0)
+            seekable -> style.setShowActionsInCompactView(0, 1, 2)
+            else -> style.setShowActionsInCompactView(0, 1)
+        }
         return Notification.Builder(this, "tv")
             .setSmallIcon(R.drawable.tv)
             .setLargeIcon(art)
@@ -109,11 +135,13 @@ class PlaybackService : Service() {
             .setOngoing(true)
             .apply {
                 if (paused != null) {
-                    addAction(if (paused) action("play", "Play", android.R.drawable.ic_media_play)
-                        else action("pause", "Pause", android.R.drawable.ic_media_pause))
+                    if (seekable) addAction(action(BACK, getString(R.string.back_10), R.drawable.back_10))
+                    addAction(if (paused) action("play", "Play", R.drawable.play)
+                        else action("pause", "Pause", R.drawable.pause))
+                    if (seekable) addAction(action(FORWARD, getString(R.string.forward_10), R.drawable.forward_10))
                 }
             }
-            .addAction(action(STOP, "Stop", R.drawable.stop))
+            .addAction(action(STOP, getString(R.string.stop), R.drawable.stop))
             .build()
     }
 
@@ -132,49 +160,64 @@ class PlaybackService : Service() {
         media.setPlaybackState(PlaybackState.Builder()
             .setState(PlaybackState.STATE_CONNECTING, PlaybackState.PLAYBACK_POSITION_UNKNOWN, 0f)
             .setActions(PlaybackState.ACTION_STOP)
-            .addCustomAction(STOP, "Stop", R.drawable.stop)
+            .addCustomAction(STOP, getString(R.string.stop), R.drawable.stop)
             .build())
         media.isActive = true
         startForeground(1, notification(title, description))
     }
 
-    private fun updateMedia(playing: Playback.Playing, state: Int, position: DlnaRenderer.Position?, metadataChanged: Boolean) {
+    private fun updateMedia(title: String, description: String, state: Int, position: DlnaRenderer.Position?) {
         val paused = state == PlaybackState.STATE_PAUSED
         val toggle = if (paused) PlaybackState.ACTION_PLAY else PlaybackState.ACTION_PAUSE
         val seek = if (position != null) PlaybackState.ACTION_SEEK_TO else 0L
-        if (metadataChanged) {
-            media.setMetadata(metadata(playing.title, playing.description, position?.duration))
-        }
-        media.setPlaybackState(PlaybackState.Builder()
+        val playbackState = PlaybackState.Builder()
             .setState(state, position?.millis ?: PlaybackState.PLAYBACK_POSITION_UNKNOWN,
                 if (state == PlaybackState.STATE_PLAYING) 1f else 0f)
             .setActions(toggle or PlaybackState.ACTION_PLAY_PAUSE or PlaybackState.ACTION_STOP or seek)
-            .addCustomAction(STOP, "Stop", R.drawable.stop)
-            .build())
-        if (status.value != playing) {
-            status.value = playing
+            .apply {
+                if (position != null) {
+                    addCustomAction(BACK, getString(R.string.back_10), R.drawable.back_10)
+                    addCustomAction(FORWARD, getString(R.string.forward_10), R.drawable.forward_10)
+                }
+            }
+            .addCustomAction(STOP, getString(R.string.stop), R.drawable.stop)
+            .build()
+        val previous = status.value as? Playback.Playing
+        val changed = previous?.title != title || previous.description != description || previous.duration != position?.duration
+        if (changed) media.setMetadata(metadata(title, description, position?.duration))
+        media.setPlaybackState(playbackState)
+        status.value = Playback.Playing(title, description, position?.duration, playbackState, media.controller.transportControls)
+        if (changed) {
             media.isActive = true
-            startForeground(1, notification(playing.title, playing.description, paused))
+            startForeground(1, notification(title, description, paused, position != null))
         }
     }
 
     override fun onStartCommand(intent: Intent, flags: Int, startId: Int): Int {
-        if (intent.action == "play" || intent.action == "pause") {
-            commands?.trySend(if (intent.action == "play") Command.PLAY else Command.PAUSE) ?: stopSelf(startId)
+        command(intent.action)?.let {
+            commands?.send(it) ?: stopSelf(startId)
             return START_NOT_STICKY
         }
-        val previous = session
-        val controls = Channel<Command>(Channel.BUFFERED)
-        commands = controls
         val stopping = intent.action == STOP
-        if (!stopping) {
+        if (stopping && stopRequested) return START_NOT_STICKY
+        val wasStopping = stopRequested
+        stopRequested = stopping
+        val previous = session
+        commands?.close()
+        val controls = PlaybackControls()
+        commands = controls
+        if (stopping) {
+            media.isActive = false
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            status.value = Playback.Finished
+        } else {
             val manager = getSystemService(NotificationManager::class.java)
             manager.cancel(2)
             manager.createNotificationChannel(NotificationChannel("tv", "Playback", NotificationManager.IMPORTANCE_LOW))
             connecting(Playback.Searching, "Searching for TVs…")
         }
         session = scope.launch {
-            control.dispatcher.cancelAll()
+            if (!wasStopping) control.dispatcher.cancelAll()
             withContext(NonCancellable) { previous?.cancelAndJoin() }
             ensureActive()
             val result = try {
@@ -196,28 +239,26 @@ class PlaybackService : Service() {
                     else -> "Couldn’t connect to the TV"
                 })
             }
-            ensureActive()
-            status.value = if (result is Playback.Failure) result.copy(source = intent) else result
-            if (result is Playback.Failure) {
-                val error = Notification.Builder(this@PlaybackService, "tv")
-                    .setSmallIcon(R.drawable.tv)
-                    .setContentTitle(getString(R.string.app_name))
-                    .setContentText(result.message)
-                    .build()
-                getSystemService(NotificationManager::class.java).notify(2, error)
-            }
-            // Notification actions also advance the service start ID during this cast.
             withContext(Dispatchers.Main.immediate) {
-                if (commands === controls) {
-                    commands = null
-                    stopSelf()
+                if (commands !== controls) return@withContext
+                commands = null
+                status.value = if (result is Playback.Failure) result.copy(source = intent) else result
+                if (result is Playback.Failure) {
+                    val error = Notification.Builder(this@PlaybackService, "tv")
+                        .setSmallIcon(R.drawable.tv)
+                        .setContentTitle(getString(R.string.app_name))
+                        .setContentText(result.message)
+                        .build()
+                    getSystemService(NotificationManager::class.java).notify(2, error)
                 }
+                // Notification actions also advance the service start ID during this cast.
+                stopSelf()
             }
         }
         return START_NOT_STICKY
     }
 
-    private suspend fun cast(intent: Intent, controls: Channel<Command>): Playback {
+    private suspend fun cast(intent: Intent, controls: PlaybackControls): Playback {
         val network = getSystemService(ConnectivityManager::class.java)
         val local = network.getLinkProperties(network.activeNetwork)?.linkAddresses
             ?.map { it.address }?.filterIsInstance<Inet4Address>()?.firstOrNull()
@@ -246,16 +287,15 @@ class PlaybackService : Service() {
                 val fixed = object : VolumeProvider(VOLUME_CONTROL_FIXED, 0, 0) {}
                 media.setPlaybackToRemote(fixed)
                 var provider: VolumeProvider? = null
-                var duration: Long? = null
-                val finished = tv.monitor(controls) { (state, position, volume) ->
+                controls.onChange = { (state, position, volume) ->
                     if (volume == null && provider != null) {
                         media.setPlaybackToRemote(fixed)
                         provider = null
                     } else if (volume != null && provider == null) {
                         provider = object : VolumeProvider(VOLUME_CONTROL_ABSOLUTE, 100, volume) {
-                            override fun onSetVolumeTo(value: Int) { controls.trySend(Command.Volume(value)) }
+                            override fun onSetVolumeTo(value: Int) { controls.send(Command.Volume(value)) }
                             override fun onAdjustVolume(direction: Int) {
-                                if (direction == 1 || direction == -1) controls.trySend(Command.Volume(direction, relative = true))
+                                if (direction == 1 || direction == -1) controls.send(Command.Volume(direction, relative = true))
                             }
                         }.also { media.setPlaybackToRemote(it) }
                     } else if (volume != null && volume != provider?.currentVolume) {
@@ -269,20 +309,20 @@ class PlaybackService : Service() {
                         state == "PLAYING" -> "Streaming to ${tv.name}"
                         else -> "Buffering on ${tv.name}"
                     }
-                    val playing = Playback.Playing(proxy.title, description)
-                    updateMedia(playing, when {
+                    updateMedia(proxy.title, description, when {
                         state == "PAUSED_PLAYBACK" -> PlaybackState.STATE_PAUSED
                         state == "PLAYING" && source == StreamProxy.Source.READY -> PlaybackState.STATE_PLAYING
                         else -> PlaybackState.STATE_BUFFERING
-                    }, position, status.value != playing || duration != position?.duration)
-                    duration = position?.duration
+                    }, position)
                 }
+                val finished = tv.monitor(controls.commands, controls::completed, controls::report)
                 return when {
                     proxy.sourceState() == StreamProxy.Source.FAILED -> Playback.Failure("Video source unavailable")
                     !finished -> Playback.Failure("TV couldn’t play this video")
                     else -> Playback.Finished
                 }
             } finally {
+                controls.close()
                 media.isActive = false
                 if (!currentCoroutineContext().isActive) runCatching { tv.stop() }
             }
@@ -290,6 +330,7 @@ class PlaybackService : Service() {
     }
 
     override fun onDestroy() {
+        commands?.close()
         control.dispatcher.cancelAll()
         scope.cancel()
         media.release()

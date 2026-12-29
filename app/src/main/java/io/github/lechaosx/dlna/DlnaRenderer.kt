@@ -1,6 +1,7 @@
 package io.github.lechaosx.dlna
 
 import java.io.IOException
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.channels.Channel
@@ -136,9 +137,10 @@ class DlnaRenderer(
     }
 
     sealed interface Command {
-        data object PLAY : Command
-        data object PAUSE : Command
-        data class Seek(val millis: Long) : Command
+        class SetPaused(val paused: Boolean) : Command {
+            val state get() = if (paused) "PAUSED_PLAYBACK" else "PLAYING"
+        }
+        data class Seek(val millis: Long, val relative: Boolean = false) : Command
         data class Volume(val level: Int, val relative: Boolean = false) : Command
     }
 
@@ -158,7 +160,11 @@ class DlnaRenderer(
         client.command("Seek", "<Unit>REL_TIME</Unit><Target>$target</Target>")
     }
 
-    suspend fun monitor(commands: Channel<Command> = Channel(Channel.BUFFERED), onState: (Status) -> Unit): Boolean {
+    suspend fun monitor(
+        commands: Channel<Command> = Channel(Channel.BUFFERED),
+        completed: (Command, Boolean) -> Unit = { _, _ -> },
+        onState: (Status) -> Unit,
+    ): Boolean {
         var playing = false
         var attempts = 0
         var errors = 0
@@ -178,24 +184,43 @@ class DlnaRenderer(
         }
         while (playing || attempts++ < 60) {
             var command = withTimeoutOrNull(if (playing) 5000L else 1500L) { commands.receive() }
+            var targetSeek: Command.Seek? = null
+            var targetTransport: Command.SetPaused? = null
             var targetVolume: Int? = null
             while (command != null) {
                 coroutineContext.ensureActive()
-                try {
-                    when (command) {
-                        Command.PLAY -> client.command("Play", "<Speed>1</Speed>")
-                        Command.PAUSE -> client.command("Pause")
-                        is Command.Seek -> if (position != null) seek(command.millis.coerceIn(0, position.duration))
-                        is Command.Volume -> if (volume != null) {
-                            if (command.relative && targetVolume == null) volume = readVolume()
-                            val base = if (command.relative) targetVolume ?: volume else 0
-                            if (base != null) targetVolume = (base + command.level).coerceIn(0, 100)
-                        }
+                when (command) {
+                    is Command.SetPaused -> targetTransport = command
+                    is Command.Seek -> {
+                        // Collect a burst of taps before making the TV refill its buffer.
+                        if (targetSeek == null) delay(200)
+                        targetSeek = command
                     }
-                } catch (_: IOException) {
-                    // A TV can reject a command or lose its reply while playback continues.
+                    is Command.Volume -> if (volume != null) {
+                        if (command.relative && targetVolume == null) volume = readVolume()
+                        val base = if (command.relative) targetVolume ?: volume else 0
+                        if (base != null) targetVolume = (base + command.level).coerceIn(0, 100)
+                    }
                 }
                 command = commands.tryReceive().getOrNull()
+            }
+            if (targetSeek != null) {
+                coroutineContext.ensureActive()
+                try {
+                    seek(targetSeek.millis.coerceIn(0, position?.duration ?: Long.MAX_VALUE))
+                    completed(targetSeek, true)
+                } catch (_: IOException) {
+                    completed(targetSeek, false)
+                }
+            }
+            if (targetTransport != null) {
+                coroutineContext.ensureActive()
+                try {
+                    if (targetTransport.paused) client.command("Pause") else client.command("Play", "<Speed>1</Speed>")
+                    completed(targetTransport, true)
+                } catch (_: IOException) {
+                    completed(targetTransport, false)
+                }
             }
             val service = sound
             if (service != null && targetVolume != null) {

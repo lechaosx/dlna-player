@@ -253,6 +253,94 @@ class CastingTest {
         }
     }
 
+    @Test fun stoppingIgnoresLateTvReportsAndControlTaps() {
+        val controls = PlaybackControls()
+        val playing = DlnaRenderer.Status("PLAYING", null, null)
+        val updates = mutableListOf<DlnaRenderer.Status>()
+        controls.onChange = { updates += it }
+        controls.report(playing)
+        controls.close()
+        controls.report(playing)
+        controls.send(DlnaRenderer.Command.SetPaused(true))
+        assertEquals(listOf(playing), updates)
+        assertTrue(controls.commands.tryReceive().isFailure)
+    }
+
+    @Test fun reflectsTapsImmediatelyAndIgnoresSupersededRepliesUntilAcknowledgedOrTimedOut() {
+        var now = 0L
+        val controls = PlaybackControls { now }
+        val tv = DlnaRenderer.Status("PLAYING", DlnaRenderer.Position(10_000, 90_000), null)
+        var displayed = tv
+        controls.onChange = { displayed = it }
+        controls.report(tv)
+        now += 2000
+        controls.send(DlnaRenderer.Command.Seek(10_000, relative = true))
+        assertEquals(22_000L, displayed.position?.millis)
+        val first = controls.commands.tryReceive().getOrThrow()
+        controls.send(DlnaRenderer.Command.Seek(40_000))
+        controls.send(DlnaRenderer.Command.Seek(10_000, relative = true))
+        assertEquals(50_000L, displayed.position?.millis)
+        controls.completed(first, false)
+        controls.report(tv)
+        assertEquals(50_000L, displayed.position?.millis)
+        controls.commands.tryReceive()
+        controls.completed(controls.commands.tryReceive().getOrThrow(), true)
+        controls.toggle()
+        assertEquals("PAUSED_PLAYBACK", displayed.state)
+        controls.toggle()
+        assertEquals("PLAYING", displayed.state)
+        controls.report(tv.copy(state = "PAUSED_PLAYBACK"))
+        assertEquals("PLAYING", displayed.state)
+        assertEquals(50_000L, displayed.position?.millis)
+        controls.commands.tryReceive()
+        controls.completed(controls.commands.tryReceive().getOrThrow(), true)
+        now += 6000
+        controls.report(tv.copy(state = "PAUSED_PLAYBACK"))
+        assertEquals("PAUSED_PLAYBACK", displayed.state)
+        assertEquals(tv.position, displayed.position)
+    }
+
+    @Test fun combinesJumpsAcrossStalePositionReportsAndResetsAfterRejection() = runTest {
+        val targets = mutableListOf<String>()
+        var polls = 0
+        server.createContext("/transport") { exchange ->
+            val action = exchange.requestHeaders.getFirst("SOAPAction").substringAfter('#').trim('"')
+            val body = when (action) {
+                "GetTransportInfo" -> {
+                    val state = if (++polls <= 6) "PLAYING" else "STOPPED"
+                    "<CurrentTransportState>$state</CurrentTransportState>"
+                }
+                "GetPositionInfo" -> "<RelTime>00:00:20</RelTime><TrackDuration>00:01:00</TrackDuration>"
+                "Seek" -> {
+                    val request = exchange.requestBody.bufferedReader().readText()
+                    targets += request.substringAfter("<Target>").substringBefore("</Target>")
+                    if (targets.size == 4) "<errorCode>711</errorCode>" else ""
+                }
+                else -> ""
+            }
+            val xml = "<Envelope>$body</Envelope>".toByteArray()
+            exchange.sendResponseHeaders(if ("errorCode" in body) 500 else 200, xml.size.toLong())
+            exchange.responseBody.use { it.write(xml) }
+        }
+        val controls = PlaybackControls()
+        fun jump(millis: Long) = controls.send(DlnaRenderer.Command.Seek(millis, relative = true))
+        val tv = DlnaRenderer("LG", "lg", host, client, transport)
+        assertTrue(tv.monitor(controls.commands, controls::completed) {
+            controls.report(it)
+            when (polls) {
+                1 -> repeat(3) { jump(10_000) }
+                2 -> jump(-10_000)
+                3 -> {
+                    controls.send(DlnaRenderer.Command.Seek(5000))
+                    jump(-10_000)
+                }
+                4 -> repeat(7) { jump(10_000) }
+                5 -> jump(10_000)
+            }
+        })
+        assertEquals(listOf("00:00:50", "00:00:40", "00:00:00", "00:01:00", "00:00:30"), targets)
+    }
+
     @Test fun tracksPlaybackTimeAndTvVolume() = runTest {
         server.createContext("/device.xml") { exchange ->
             val xml = """
@@ -372,13 +460,17 @@ class CastingTest {
             exchange.responseBody.use { it.write(body) }
         }
         val tv = DlnaRenderer("LG", "lg", host, client, transport)
-        val commands = Channel<DlnaRenderer.Command>(Channel.CONFLATED)
+        val commands = Channel<DlnaRenderer.Command>(Channel.BUFFERED)
         val observed = mutableListOf<String>()
         assertTrue(tv.monitor(commands) { state ->
             observed += state.state
             when (observed.size) {
-                1 -> commands.trySend(DlnaRenderer.Command.PAUSE)
-                2 -> commands.trySend(DlnaRenderer.Command.PLAY)
+                1 -> {
+                    commands.trySend(DlnaRenderer.Command.SetPaused(true))
+                    commands.trySend(DlnaRenderer.Command.SetPaused(false))
+                    commands.trySend(DlnaRenderer.Command.SetPaused(true))
+                }
+                2 -> commands.trySend(DlnaRenderer.Command.SetPaused(false))
             }
         })
         assertEquals(listOf("GetTransportInfo", "Pause", "GetTransportInfo", "Play", "GetTransportInfo", "GetTransportInfo"), actions.filterNot { it == "GetPositionInfo" })
@@ -409,7 +501,7 @@ class CastingTest {
         launch {
             delay(2000)
             repeat(3) {
-                commands.send(DlnaRenderer.Command.PAUSE)
+                commands.send(DlnaRenderer.Command.SetPaused(true))
                 delay(500)
             }
         }
