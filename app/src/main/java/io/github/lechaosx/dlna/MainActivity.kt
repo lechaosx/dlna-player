@@ -23,6 +23,23 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 
 class MainActivity : Activity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        // A caller requesting an activity result can keep even a singleTask activity in its own task.
+        if (intent.action == Intent.ACTION_VIEW && intent.scheme in listOf("http", "https")) {
+            val title = intent.getCharSequenceExtra(Intent.EXTRA_TITLE)?.takeIf { it.isNotBlank() }
+                ?: intent.getCharSequenceExtra("title")
+            startActivity(Intent(this, PlaybackActivity::class.java)
+                .setAction(Intent.ACTION_VIEW)
+                .setDataAndType(intent.data, intent.type)
+                .putExtra(Intent.EXTRA_TITLE, title?.toString())
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        }
+        finish()
+    }
+}
+
+class PlaybackActivity : Activity() {
     private val scope = MainScope()
     private var observing = false
 
@@ -45,10 +62,6 @@ class MainActivity : Activity() {
     private fun open() {
         if (intent.action == Intent.ACTION_MAIN || intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0) {
             observe()
-            return
-        }
-        if (intent.action != Intent.ACTION_VIEW || intent.scheme !in listOf("http", "https")) {
-            finish()
             return
         }
         val permissions = buildList {

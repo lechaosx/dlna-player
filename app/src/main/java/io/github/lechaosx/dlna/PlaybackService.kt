@@ -34,10 +34,8 @@ class PlaybackService : Service() {
 
         fun start(context: Context, source: Intent) {
             status.value = Playback.Searching
-            val title = source.getCharSequenceExtra(Intent.EXTRA_TITLE)?.takeIf { it.isNotBlank() }
-                ?: source.getCharSequenceExtra("title")
             context.startForegroundService(Intent(context, PlaybackService::class.java)
-                .putExtra(Intent.EXTRA_TITLE, title?.toString())
+                .putExtra(Intent.EXTRA_TITLE, source.getStringExtra(Intent.EXTRA_TITLE))
                 .setDataAndType(source.data, source.type))
         }
 
@@ -56,7 +54,7 @@ class PlaybackService : Service() {
     override fun onBind(intent: Intent) = null
 
     private fun notification(playing: Playback.Playing? = null): Notification {
-        val show = Intent(this, MainActivity::class.java).setAction(Intent.ACTION_MAIN)
+        val show = Intent(this, PlaybackActivity::class.java).setAction(Intent.ACTION_MAIN)
         val stop = Intent(this, PlaybackService::class.java).setAction(STOP)
         val action = PendingIntent.getService(this, 0, stop, PendingIntent.FLAG_IMMUTABLE)
         return Notification.Builder(this, "tv")
