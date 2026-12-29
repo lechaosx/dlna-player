@@ -20,9 +20,7 @@ sealed interface Playback {
     data object Searching : Playback
     data class Pick(val devices: List<String>) : Playback
     data class Starting(val name: String) : Playback
-    data class Playing(val name: String, val title: String) : Playback {
-        val description get() = "Streaming to $name"
-    }
+    data class Playing(val title: String, val description: String) : Playback
     data class Failure(val message: String) : Playback
     data object Finished : Playback
 }
@@ -75,6 +73,7 @@ class PlaybackService : Service() {
         val stopping = intent.action == STOP
         if (!stopping) {
             val manager = getSystemService(NotificationManager::class.java)
+            manager.cancel(2)
             manager.createNotificationChannel(NotificationChannel("tv", "Playback", NotificationManager.IMPORTANCE_LOW))
             startForeground(1, notification())
         }
@@ -82,7 +81,7 @@ class PlaybackService : Service() {
             control.dispatcher.cancelAll()
             withContext(NonCancellable) { previous?.cancelAndJoin() }
             ensureActive()
-            status.value = try {
+            val result = try {
                 if (stopping) Playback.Finished else cast(intent)
             } catch (e: CancellationException) {
                 throw e
@@ -95,7 +94,21 @@ class PlaybackService : Service() {
                 }
                 val reason = (e as? RendererFault)?.code?.let { "UPnP $it" } ?: e.javaClass.simpleName
                 Log.w("DLNA", "$stage failed: $reason")
-                Playback.Failure("Couldn’t connect to the TV")
+                Playback.Failure(when {
+                    e is RendererFault -> "TV rejected the playback request"
+                    status.value is Playback.Playing -> "Lost connection to the TV"
+                    else -> "Couldn’t connect to the TV"
+                })
+            }
+            ensureActive()
+            status.value = result
+            if (result is Playback.Failure) {
+                val error = Notification.Builder(this@PlaybackService, "tv")
+                    .setSmallIcon(R.drawable.tv)
+                    .setContentTitle(getString(R.string.app_name))
+                    .setContentText(result.message)
+                    .build()
+                getSystemService(NotificationManager::class.java).notify(2, error)
             }
             stopSelf(startId)
         }
@@ -125,12 +138,26 @@ class PlaybackService : Service() {
             currentCoroutineContext().ensureActive()
             try {
                 tv.play(proxy.url, proxy.mime, proxy.title, proxy.features)
-                val started = tv.monitor {
-                    val playing = Playback.Playing(tv.name, proxy.title)
-                    status.value = playing
-                    startForeground(1, notification(playing))
+                val finished = tv.monitor { state ->
+                    val source = proxy.sourceState()
+                    val description = when {
+                        state == "PAUSED_PLAYBACK" -> "Paused on ${tv.name}"
+                        source == StreamProxy.Source.FAILED -> "Video source unavailable"
+                        source == StreamProxy.Source.WAITING -> "Waiting for video"
+                        state == "PLAYING" -> "Streaming to ${tv.name}"
+                        else -> "Buffering on ${tv.name}"
+                    }
+                    val playing = Playback.Playing(proxy.title, description)
+                    if (status.value != playing) {
+                        status.value = playing
+                        startForeground(1, notification(playing))
+                    }
                 }
-                return if (started) Playback.Finished else Playback.Failure("TV couldn’t start playback")
+                return when {
+                    proxy.sourceState() == StreamProxy.Source.FAILED -> Playback.Failure("Video source unavailable")
+                    !finished -> Playback.Failure("TV couldn’t play this video")
+                    else -> Playback.Finished
+                }
             } finally {
                 if (!currentCoroutineContext().isActive) runCatching { tv.stop() }
             }

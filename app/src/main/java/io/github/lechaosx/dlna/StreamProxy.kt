@@ -89,6 +89,40 @@ class StreamProxy(
 
     val url = "http://${local.hostAddress}:$listeningPort$path"
 
+    internal enum class Source { READY, WAITING, FAILED }
+
+    // A seek can leave an earlier request blocked after the TV starts reading a new range.
+    @Volatile private var latest: VideoRequest? = null
+
+    internal fun sourceState(now: Long = System.nanoTime()): Source {
+        val request = latest ?: return Source.READY
+        val since = request.pendingSince
+        return when {
+            request.failed -> Source.FAILED
+            since != 0L && now - since >= TimeUnit.SECONDS.toNanos(10) -> Source.WAITING
+            else -> Source.READY
+        }
+    }
+
+    private class VideoRequest {
+        @Volatile var pendingSince = System.nanoTime()
+        @Volatile var failed = false
+
+        fun track(stream: java.io.InputStream) = object : FilterInputStream(stream) {
+            override fun read(buffer: ByteArray, offset: Int, count: Int): Int {
+                pendingSince = System.nanoTime()
+                try {
+                    return super.read(buffer, offset, count)
+                } catch (e: IOException) {
+                    failed = true
+                    throw e
+                } finally {
+                    pendingSince = 0
+                }
+            }
+        }
+    }
+
     private fun fileTitle(filename: String): String? {
         val name = filename.substringAfterLast('/').substringAfterLast('\\').substringBeforeLast('.')
         if (name.matches(Regex("[a-zA-Z0-9_-]{24,}")) || name.none { it.isLetter() }) return null
@@ -110,18 +144,23 @@ class StreamProxy(
 
         val request = upstream.newBuilder().method(session.method.name, null)
         session.headers["range"]?.let { request.header("Range", it) }
+        val video = if (session.method == Method.GET) VideoRequest().also { latest = it } else null
         val response = try {
             mediaClient.newCall(request.build()).execute()
         } catch (e: IOException) {
+            video?.failed = true
             log.warning("Source request failed: " + e.javaClass.simpleName)
             return newFixedLengthResponse(Status.INTERNAL_ERROR, MIME_PLAINTEXT, "")
         }
+        video?.pendingSince = 0
+        video?.failed = !response.isSuccessful && response.code != 416
         if (!response.isSuccessful) log.warning("Source HTTP " + response.code)
         val status = Status.lookup(response.code) ?: Status.INTERNAL_ERROR
         val contentType = response.header("Content-Type")?.takeIf { it.startsWith("video/") } ?: mime
         val length = response.header("Content-Length")?.toLongOrNull() ?: -1L
-        val stream = if (session.method == Method.GET && length > 0) mediaStream(response, length)
+        val body = if (video != null && length > 0) mediaStream(response, length)
             else response.body.byteStream()
+        val stream = if (video != null && response.isSuccessful) video.track(body) else body
         val result = if (length >= 0) newFixedLengthResponse(status, contentType, stream, length)
             else newChunkedResponse(status, contentType, stream)
         val contentRange = response.header("Content-Range")

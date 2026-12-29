@@ -19,6 +19,28 @@ class CastingTest {
 
     @After fun shutdown() = server.stop(0)
 
+    @Test fun onlyShowsWaitingDuringBlockedVideoReads() {
+        java.net.ServerSocket(0, 1, host).use { origin ->
+            origin.soTimeout = 3000
+            val source = "http://127.0.0.1:${origin.localPort}/clip.mp4"
+            StreamProxy(host, host, client, source, title = "Clip").use { proxy ->
+                val later = System.nanoTime() + java.util.concurrent.TimeUnit.MINUTES.toNanos(1)
+                assertEquals(StreamProxy.Source.READY, proxy.sourceState(later))
+                val tv = java.util.concurrent.CompletableFuture.supplyAsync { URL(proxy.url).readText() }
+                origin.accept().use { socket ->
+                    socket.soTimeout = 3000
+                    val input = socket.getInputStream().bufferedReader()
+                    while (!input.readLine().isNullOrEmpty()) {}
+                    assertEquals(StreamProxy.Source.READY, proxy.sourceState())
+                    assertEquals(StreamProxy.Source.WAITING, proxy.sourceState(later))
+                    socket.getOutputStream().write("HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nclip".toByteArray())
+                    assertEquals("clip", tv.get(3, java.util.concurrent.TimeUnit.SECONDS))
+                    assertEquals(StreamProxy.Source.READY, proxy.sourceState(later))
+                }
+            }
+        }
+    }
+
     @Test fun stoppingWhileBufferingClosesTheUpstreamSocket() {
         java.net.ServerSocket(0, 1, host).use { origin ->
             origin.soTimeout = 3000
@@ -74,6 +96,7 @@ class CastingTest {
         }
         StreamProxy(host, host, client, "$base/clip.mp4", title = "Clip").use { proxy ->
             assertEquals("ab", URL(proxy.url).readText())
+            assertEquals(StreamProxy.Source.FAILED, proxy.sourceState())
         }
         assertEquals(2, requests)
     }
@@ -124,6 +147,7 @@ class CastingTest {
             val invalid = url.openConnection() as java.net.HttpURLConnection
             invalid.setRequestProperty("Range", "bytes=8-")
             assertEquals(416, invalid.responseCode)
+            assertEquals(StreamProxy.Source.READY, proxy.sourceState())
             assertNull(invalid.getHeaderField("contentFeatures.dlna.org"))
             assertEquals("bytes */6", invalid.getHeaderField("Content-Range"))
             val other = URL(url, "/other").openConnection() as java.net.HttpURLConnection
@@ -189,6 +213,23 @@ class CastingTest {
         }
     }
 
+    @Test fun reportsTransportErrorsEvenWhenTheTvReturnsStopped() = runTest {
+        var poll = 0
+        server.createContext("/transport") { exchange ->
+            val state = if (++poll == 1) "PLAYING" else "STOPPED"
+            val status = if (poll == 2) "ERROR_OCCURRED" else "OK"
+            val body = """
+                <Envelope><CurrentTransportState>$state</CurrentTransportState>
+                <CurrentTransportStatus>$status</CurrentTransportStatus></Envelope>
+            """.toByteArray()
+            exchange.sendResponseHeaders(200, body.size.toLong())
+            exchange.responseBody.use { it.write(body) }
+        }
+        val tv = DlnaRenderer("LG", "lg", host, client, "urn:schemas-upnp-org:service:AVTransport:1",
+            okhttp3.Request.Builder().url("$base/transport").build().url)
+        assertFalse(tv.monitor {})
+    }
+
     @Test fun allowsSlowStartupAndTransientPollFailures() = runTest {
         val states = buildList {
             for (state in listOf("TRANSITIONING", "LG_TRANSITIONING", "PAUSED_PLAYBACK")) {
@@ -205,9 +246,9 @@ class CastingTest {
         }
         val tv = DlnaRenderer("LG", "lg", host, client, "urn:schemas-upnp-org:service:AVTransport:1",
             okhttp3.Request.Builder().url("$base/transport").build().url)
-        var playing = false
-        assertTrue(tv.monitor { playing = true })
-        assertTrue(playing)
+        val observed = mutableListOf<String>()
+        assertTrue(tv.monitor { observed += it })
+        assertEquals(listOf("PLAYING", "PAUSED_PLAYBACK", "PLAYING"), observed.takeLast(3))
         assertFalse(states.hasNext())
         assertFalse(tv.monitor { fail("Stopped TV reported as playing") })
     }

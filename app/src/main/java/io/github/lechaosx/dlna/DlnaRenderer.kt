@@ -109,9 +109,13 @@ class DlnaRenderer(
         startup.command("Play", "<Speed>1</Speed>")
     }
 
-    fun state() = client.command("GetTransportInfo").value("CurrentTransportState")
+    fun state(): String? {
+        val info = client.command("GetTransportInfo")
+        if (info.value("CurrentTransportStatus") == "ERROR_OCCURRED") return "ERROR_OCCURRED"
+        return info.value("CurrentTransportState")
+    }
 
-    suspend fun monitor(onPlaying: () -> Unit): Boolean {
+    suspend fun monitor(onState: (String) -> Unit): Boolean {
         var playing = false
         var attempts = 0
         var errors = 0
@@ -124,10 +128,14 @@ class DlnaRenderer(
                 continue
             }
             when (current) {
-                "TRANSITIONING", "LG_TRANSITIONING", "PAUSED_PLAYBACK" -> attempts = 0
-                "PLAYING" -> if (!playing) {
+                "ERROR_OCCURRED" -> return false
+                "TRANSITIONING", "LG_TRANSITIONING", "PAUSED_PLAYBACK" -> {
+                    attempts = 0
+                    onState(current)
+                }
+                "PLAYING" -> {
                     playing = true
-                    onPlaying()
+                    onState(current)
                 }
                 "STOPPED", "NO_MEDIA_PRESENT" -> if (playing) return true
             }
