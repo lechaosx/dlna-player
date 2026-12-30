@@ -22,7 +22,7 @@ If your video app runs a streaming server on your phone, let it run in the
 background so playback can continue when you lock the screen. In Stremio
 2.8 or later, enable **Server → Run in the background**.
 
-If playback stops unexpectedly, open **Playback log** in DLNA Player to
+If playback stops unexpectedly, open **⋮ → Playback log** in DLNA Player to
 check for errors reading the video source or reaching the TV.
 
 ## Build

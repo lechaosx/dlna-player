@@ -29,6 +29,10 @@
     <string name="retry">Zkusit znovu</string>
     <string name="playback_log">Záznam přehrávání</string>
     <string name="log_empty">Zatím nejsou zaznamenány žádné události.</string>
+    <string name="log_empty_hint">Až spustíte video, uvidíte zde události připojení a přehrávání.</string>
+    <string name="log_back">Zpět</string>
+    <string name="log_copy">Kopírovat záznam</string>
+    <string name="log_copied">Záznam přehrávání zkopírován</string>
     <string name="log_clear">Vymazat</string>
     <string name="log_confirm">Vymazat celý záznam přehrávání?</string>
     <string name="log_start">Připojuji se k zařízení</string>

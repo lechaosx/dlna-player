@@ -5,11 +5,8 @@ import android.Manifest.permission.POST_NOTIFICATIONS
 import android.animation.ValueAnimator
 import android.annotation.SuppressLint
 import android.app.Activity
-import android.app.AlertDialog
 import android.app.KeyguardManager
 import android.app.NotificationManager
-import android.content.ClipData
-import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.PackageManager.PERMISSION_GRANTED
 import android.graphics.Typeface
@@ -17,10 +14,7 @@ import android.media.session.PlaybackState
 import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
-import android.text.SpannableStringBuilder
-import android.text.Spanned
 import android.text.format.DateUtils
-import android.text.style.ForegroundColorSpan
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
@@ -29,18 +23,17 @@ import android.view.WindowInsets
 import android.view.animation.AlphaAnimation
 import android.view.animation.Animation
 import android.widget.Button
+import android.widget.FrameLayout
 import android.widget.ImageButton
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.PopupMenu
 import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.SeekBar
 import android.widget.TextView
 import android.window.OnBackInvokedCallback
 import android.window.OnBackInvokedDispatcher
-import io.github.lechaosx.dlna.PlaybackLog.Event
-import java.text.DateFormat
-import java.util.Date
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -50,7 +43,6 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 
 class MainActivity : Activity() {
@@ -86,7 +78,6 @@ class PlaybackActivity : Activity() {
     private var updateControls: ((Playback.Playing) -> Unit)? = null
     private var ticker: Job? = null
     private var started = false
-    private var logDialog: AlertDialog? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -105,7 +96,6 @@ class PlaybackActivity : Activity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        logDialog?.dismiss()
         stopDiscovery()
         picker = null
         setIntent(intent)
@@ -236,7 +226,7 @@ class PlaybackActivity : Activity() {
         val content = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
-            setPadding(space, space * 2, space, space * 2)
+            setPadding(space, 0, space, space * 2)
         }
         fun title(label: String) {
             content.addView(TextView(this).apply {
@@ -324,85 +314,31 @@ class PlaybackActivity : Activity() {
             Playback.Finished -> return finish()
         }
         if (state is Playback.Starting) button(getString(R.string.stop), ::stopCasting)
-        if (state == null || state is Playback.Failure) {
-            content.addView(Button(this, null, android.R.attr.borderlessButtonStyle).apply {
-                setText(R.string.playback_log)
-                isAllCaps = false
-                setTextColor(getColor(R.color.cream))
-                setOnClickListener { showPlaybackLog(it) }
-            })
-        }
-        setContentView(ScrollView(this).apply {
-            isFillViewport = true
-            addView(content)
-        })
-    }
-
-    private fun showPlaybackLog(button: View) {
-        button.isEnabled = false
-        scope.launch {
-            val entries = withContext(Dispatchers.IO) { PlaybackLog(noBackupFilesDir).read() }
-            button.isEnabled = true
-            if (!button.isAttachedToWindow || isFinishing) return@launch
-            val dialog = AlertDialog.Builder(this@PlaybackActivity)
-                .setTitle(R.string.playback_log)
-                .setPositiveButton(android.R.string.ok, null)
-            if (entries.isEmpty()) {
-                dialog.setMessage(R.string.log_empty)
-            } else {
-                val message = playbackLogText(entries)
-                dialog.setMessage(message)
-                    .setNegativeButton(android.R.string.copy) { _, _ ->
-                        getSystemService(ClipboardManager::class.java).setPrimaryClip(
-                            ClipData.newPlainText(getString(R.string.playback_log), message.toString())
-                        )
-                    }
-                    .setNeutralButton(R.string.log_clear) { _, _ ->
-                        logDialog = AlertDialog.Builder(this@PlaybackActivity)
-                            .setMessage(R.string.log_confirm)
-                            .setNegativeButton(android.R.string.cancel, null)
-                            .setPositiveButton(R.string.log_clear) { _, _ ->
-                                scope.launch(Dispatchers.IO) { PlaybackLog(noBackupFilesDir).clear() }
-                            }.show()
-                    }
+        setContentView(FrameLayout(this).apply {
+            if (Build.VERSION.SDK_INT >= 30) setOnApplyWindowInsetsListener { view, insets ->
+                val bars = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
+                view.setPadding(bars.left, bars.top, bars.right, bars.bottom)
+                insets
             }
-            logDialog = dialog.show()
-        }
-    }
-
-    private fun playbackLogText(entries: List<PlaybackLog.Entry>): CharSequence {
-        val date = DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.MEDIUM)
-        val text = SpannableStringBuilder()
-        for ((time, event, detail) in entries.asReversed()) {
-            if (text.isNotEmpty()) text.append("\n\n")
-            text.append(date.format(Date(time)), ForegroundColorSpan(getColor(R.color.teal)), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-            text.append('\n').append(getString(when (event) {
-                Event.START -> R.string.log_start
-                Event.PLAYING -> R.string.log_playing
-                Event.PAUSED -> R.string.log_paused
-                Event.BUFFERING -> R.string.log_buffering
-                Event.SOURCE_WAITING -> R.string.log_source_waiting
-                Event.SOURCE_FAILED -> R.string.log_source_failed
-                Event.SOURCE_RECOVERED -> R.string.log_source_recovered
-                Event.CONTROL_FAILED -> R.string.log_control_failed
-                Event.CONTROL_RECOVERED -> R.string.log_control_recovered
-                Event.DEVICE_STOPPED -> R.string.log_device_stopped
-                Event.DEVICE_ERROR -> R.string.log_device_error
-                Event.USER_STOP -> R.string.log_user_stop
-                Event.NO_NETWORK -> R.string.log_no_network
-                Event.CONNECTION_FAILED -> R.string.connection_failed
-                Event.CONNECTION_LOST -> R.string.connection_lost
-                Event.START_TIMEOUT -> R.string.log_start_timeout
-            }))
-            if (detail != null) {
-                val value = when (event) {
-                    Event.CONTROL_FAILED, Event.DEVICE_ERROR -> "UPnP $detail"
-                    else -> DateUtils.formatElapsedTime(detail.toLong())
+            addView(ImageButton(context, null, android.R.attr.actionOverflowButtonStyle).apply {
+                setColorFilter(getColor(R.color.cream))
+                setOnClickListener { anchor ->
+                    PopupMenu(context, anchor, Gravity.END).apply {
+                        menu.add(R.string.playback_log).setOnMenuItemClickListener {
+                            startActivity(Intent(context, PlaybackLogActivity::class.java))
+                            true
+                        }
+                        show()
+                    }
                 }
-                text.append(" · ").append(value)
-            }
-        }
-        return text
+            }, FrameLayout.LayoutParams(space * 2, space * 2, Gravity.TOP or Gravity.END).apply {
+                marginEnd = space / 3
+            })
+            addView(ScrollView(context).apply {
+                isFillViewport = true
+                addView(content)
+            }, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT).apply { topMargin = space * 2 })
+        })
     }
 
     private fun addControls(content: LinearLayout, space: Int) {
@@ -643,7 +579,6 @@ class PlaybackActivity : Activity() {
     }
 
     override fun onDestroy() {
-        logDialog?.dismiss()
         stopDiscovery()
         scope.cancel()
         super.onDestroy()
