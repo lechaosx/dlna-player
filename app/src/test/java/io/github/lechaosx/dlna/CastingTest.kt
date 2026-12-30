@@ -394,6 +394,65 @@ class CastingTest {
         assertEquals(tv.position, displayed.position)
     }
 
+    @Test fun pausedJumpsSurviveRejectionAndRetryOnlyOnceOnRemoteResume() {
+        var now = 0L
+        val controls = PlaybackControls { now }
+        val paused = DlnaRenderer.Status("PAUSED_PLAYBACK", DlnaRenderer.Position(20_000, 90_000), null)
+        var displayed = paused
+        controls.onChange = { displayed = it }
+        controls.report(paused)
+        repeat(3) {
+            controls.send(DlnaRenderer.Command.Seek(10_000, relative = true))
+            val jump = controls.commands.tryReceive().getOrThrow()
+            assertTrue(jump is DlnaRenderer.Command.Seek)
+            controls.completed(jump, false)
+            now += 10_000
+            controls.report(paused)
+        }
+        assertEquals(50_000L, displayed.position?.millis)
+        assertEquals("PAUSED_PLAYBACK", displayed.state)
+        assertTrue(controls.commands.tryReceive().isFailure)
+
+        val resumed = paused.copy(state = "PLAYING")
+        controls.report(resumed)
+        val retry = controls.commands.tryReceive().getOrThrow()
+        assertEquals(DlnaRenderer.Command.Seek(50_000), retry)
+        controls.completed(retry, false)
+        controls.report(resumed)
+        assertTrue(controls.commands.tryReceive().isFailure)
+        assertEquals(resumed, displayed)
+    }
+
+    @Test fun pausedScrubAndJumpApplyOnPlayIfTheDeviceIgnoredThem() {
+        val controls = PlaybackControls()
+        val paused = DlnaRenderer.Status("PAUSED_PLAYBACK", DlnaRenderer.Position(20_000, 90_000), null)
+        controls.report(paused)
+        controls.send(DlnaRenderer.Command.Seek(65_000))
+        controls.send(DlnaRenderer.Command.Seek(-10_000, relative = true))
+        controls.toggle()
+        controls.commands.tryReceive()
+        controls.completed(controls.commands.tryReceive().getOrThrow(), true)
+        controls.completed(controls.commands.tryReceive().getOrThrow(), true)
+        controls.report(paused)
+        assertTrue(controls.commands.tryReceive().isFailure)
+        controls.report(paused.copy(state = "PLAYING"))
+        assertEquals(DlnaRenderer.Command.Seek(55_000), controls.commands.tryReceive().getOrNull())
+    }
+
+    @Test fun pausedSeekUsesLastKnownTimeAndDoesNotReplayConfirmedJumps() {
+        val controls = PlaybackControls()
+        val playing = DlnaRenderer.Status("PLAYING", DlnaRenderer.Position(20_000, 90_000), null)
+        controls.report(playing)
+        controls.report(playing.copy(state = "PAUSED_PLAYBACK", position = null))
+        controls.send(DlnaRenderer.Command.Seek(10_000, relative = true))
+        val jump = controls.commands.tryReceive().getOrNull()
+        assertEquals(DlnaRenderer.Command.Seek(30_000), jump)
+        controls.completed(requireNotNull(jump), true)
+        controls.report(playing.copy(state = "PAUSED_PLAYBACK", position = DlnaRenderer.Position(30_000, 90_000)))
+        controls.report(playing.copy(position = DlnaRenderer.Position(35_000, 90_000)))
+        assertTrue(controls.commands.tryReceive().isFailure)
+    }
+
     @Test fun combinesJumpsAcrossStalePositionReportsAndResetsAfterRejection() = runTest {
         val targets = mutableListOf<String>()
         var polls = 0

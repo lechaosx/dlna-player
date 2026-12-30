@@ -11,6 +11,7 @@ internal class PlaybackControls(private val clock: () -> Long = { System.nanoTim
     private var displayed: Status? = null
     private var sampledAt = 0L
     private var seek: Command.Seek? = null
+    private var retryOnPlay = false
     private var transport: Command.SetPaused? = null
     private var seekUntil = 0L
     private var transportUntil = 0L
@@ -43,6 +44,7 @@ internal class PlaybackControls(private val clock: () -> Long = { System.nanoTim
                 val base = if (command.relative) position.millis else 0L
                 val target = (base + command.millis).coerceIn(0, position.duration)
                 val request = Command.Seek(target)
+                retryOnPlay = current.state == "PAUSED_PLAYBACK" || (seek != null && retryOnPlay)
                 seek = request
                 seekUntil = Long.MAX_VALUE
                 commands.trySend(request)
@@ -69,14 +71,24 @@ internal class PlaybackControls(private val clock: () -> Long = { System.nanoTim
         if (closed) return
         val now = clock()
         val target = seek
-        if (now >= seekUntil || seekUntil != Long.MAX_VALUE && target != null &&
-            status.position != null && abs(status.position.millis - target.millis) < 2000
-        ) seek = null
+        if (target != null && seekUntil != Long.MAX_VALUE) {
+            when {
+                status.position != null && abs(status.position.millis - target.millis) < 2000 -> seek = null
+                // Some renderers reject or silently ignore Seek while paused.
+                retryOnPlay && status.state == "PLAYING" -> {
+                    retryOnPlay = false
+                    seekUntil = Long.MAX_VALUE
+                    commands.trySend(target)
+                }
+                !retryOnPlay && now >= seekUntil -> seek = null
+            }
+        }
         if (now >= transportUntil || transportUntil != Long.MAX_VALUE && status.state == transport?.state) {
             transport = null
         }
+        val keepPosition = seek != null || (status.state == "PAUSED_PLAYBACK" && status.position == null)
         publish(status.copy(
-            position = if (seek != null) displayed?.position else status.position,
+            position = if (keepPosition) displayed?.position else status.position,
             state = transport?.state ?: status.state,
         ))
     }
