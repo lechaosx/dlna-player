@@ -2,6 +2,16 @@ plugins {
     id("com.android.application")
 }
 
+val releaseVersion = providers.gradleProperty("dlna.version").orNull
+val releaseCode = releaseVersion?.let { version ->
+    val (major, minor, patch) = Regex("""(\d{1,4})\.(\d{1,3})\.(\d{1,3})(-[0-9A-Za-z.-]+)?""")
+        .matchEntire(version)?.groupValues?.subList(1, 4)?.map(String::toLong)
+        ?: throw GradleException("Expected dlna.version like 1.2.3 or 1.2.3-rc.1, got '$version'")
+    val code = major * 1_000_000 + minor * 1_000 + patch
+    require(code in 3L..2_100_000_000L) { "Version code must exceed v1.1's code and fit Android's limit" }
+    code.toInt()
+}
+
 android {
     namespace = "io.github.lechaosx.dlna"
     compileSdk = 37
@@ -15,8 +25,8 @@ android {
     defaultConfig {
         minSdk = 26
         targetSdk = 37
-        versionCode = 2
-        versionName = "1.1"
+        versionCode = releaseCode ?: 2
+        versionName = releaseVersion ?: "1.1"
     }
 }
 

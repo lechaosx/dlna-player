@@ -23,6 +23,8 @@ during playback. Your TV needs to support the video and audio formats.
 With Nix on Linux, run `nix develop -c gradle assembleDebug`. The APK lands in
 `app/build/outputs/apk/debug/`.
 
+Pushing a tag like `v1.2.3` publishes a signed APK on GitHub Releases. A suffix like `-rc.1` marks a prerelease.
+
 ## License
 
 [MIT](LICENSE). The bundled Big Shoulders font is licensed under the

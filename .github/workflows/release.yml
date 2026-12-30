@@ -1,0 +1,55 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Signed APK
+    if: github.event_name == 'push' || github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31
+      - name: Check and build
+        run: |
+          args=()
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            args+=("-Pdlna.version=${GITHUB_REF_NAME#v}")
+          fi
+          nix develop -c gradle --no-daemon lint testDebugUnitTest assembleRelease "${args[@]}"
+          sdk=$(nix develop -c printenv ANDROID_HOME)
+          echo "APKSIGNER=$sdk/build-tools/36.0.0/apksigner" >> "$GITHUB_ENV"
+      - name: Sign and verify APK
+        env:
+          KEYSTORE_BASE64: ${{ secrets.DLNA_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.DLNA_KEYSTORE_PASSWORD }}
+        shell: bash
+        run: |
+          umask 077
+          key="$RUNNER_TEMP/release.p12"
+          trap 'rm -f "$key"' EXIT
+          printf %s "$KEYSTORE_BASE64" | base64 --decode > "$key"
+          "$APKSIGNER" sign --ks "$key" --ks-pass env:KEYSTORE_PASSWORD \
+            --out DLNA-Player-release.apk app/build/outputs/apk/release/app-release-unsigned.apk
+          "$APKSIGNER" verify --print-certs DLNA-Player-release.apk |
+            grep -Fx 'Signer #1 certificate SHA-256 digest: 30a6d84d3ca842df07a4a0ddd4e7bfd482026040f373ccbb499909d145faa94d'
+      - name: Publish release
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          args=()
+          if [[ "$GITHUB_REF_NAME" == *-* ]]; then
+            args+=(--prerelease)
+          fi
+          gh release create "$GITHUB_REF_NAME" DLNA-Player-release.apk \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes \
+            --title "DLNA Player ${GITHUB_REF_NAME#v}" "${args[@]}"
