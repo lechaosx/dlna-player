@@ -27,4 +27,22 @@
     <string name="playback_failed">Na tomto zařízení se video nepodařilo přehrát</string>
     <string name="choose_another_device">Vybrat jiné zařízení</string>
     <string name="retry">Zkusit znovu</string>
+    <string name="playback_log">Záznam přehrávání</string>
+    <string name="log_empty">Zatím nejsou zaznamenány žádné události.</string>
+    <string name="log_clear">Vymazat</string>
+    <string name="log_confirm">Vymazat celý záznam přehrávání?</string>
+    <string name="log_start">Připojuji se k zařízení</string>
+    <string name="log_playing">Přehrávání</string>
+    <string name="log_paused">Pozastaveno</string>
+    <string name="log_buffering">Načítání videa</string>
+    <string name="log_source_waiting">Čekám na data ze zdroje videa</string>
+    <string name="log_source_failed">Data ze zdroje videa se nepodařilo načíst</string>
+    <string name="log_source_recovered">Zdroj videa opět odpovídá</string>
+    <string name="log_control_failed">Nepodařilo se zjistit stav přehrávání na zařízení</string>
+    <string name="log_control_recovered">Zařízení opět hlásí stav přehrávání</string>
+    <string name="log_device_stopped">Zařízení ohlásilo konec přehrávání</string>
+    <string name="log_device_error">Zařízení ohlásilo chybu přehrávání</string>
+    <string name="log_user_stop">Požadavek na zastavení z telefonu</string>
+    <string name="log_no_network">Místní síť není dostupná</string>
+    <string name="log_start_timeout">Zařízení včas nepotvrdilo spuštění přehrávání</string>
 </resources>

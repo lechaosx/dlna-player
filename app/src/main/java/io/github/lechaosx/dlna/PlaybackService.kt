@@ -17,6 +17,7 @@ import android.media.session.MediaSession
 import android.media.session.PlaybackState
 import android.util.Log
 import io.github.lechaosx.dlna.DlnaRenderer.Command
+import io.github.lechaosx.dlna.PlaybackLog.Event
 import java.net.InetAddress
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.*
@@ -233,18 +234,23 @@ class PlaybackService : Service() {
             if (!wasStopping) control.dispatcher.cancelAll()
             withContext(NonCancellable) { previous?.cancelAndJoin() }
             ensureActive()
+            val history = PlaybackLog(noBackupFilesDir)
+            history.record(if (stopping) Event.USER_STOP else Event.START)
             val result = try {
-                if (stopping) Playback.Finished else cast(intent, controls)
+                if (stopping) Playback.Finished else cast(intent, controls, history)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 ensureActive()
-                val stage = if (status.value is Playback.Playing) "Monitoring playback" else "Starting playback"
+                val monitoring = status.value is Playback.Playing
+                if (e is RendererFault) history.record(Event.DEVICE_ERROR, e.code)
+                else history.connectionFailure(monitoring)
+                val stage = if (monitoring) "Monitoring playback" else "Starting playback"
                 val reason = (e as? RendererFault)?.code?.let { "UPnP $it" } ?: e.javaClass.simpleName
                 Log.w("DLNA", "$stage failed: $reason")
                 when {
                     e is RendererFault -> videoRejected(e.code)
-                    status.value is Playback.Playing -> Playback.Failure(R.string.connection_lost)
+                    monitoring -> Playback.Failure(R.string.connection_lost)
                     else -> Playback.Failure(R.string.connection_failed)
                 }
             }
@@ -284,8 +290,11 @@ class PlaybackService : Service() {
         action = R.string.choose_another_device,
     )
 
-    private suspend fun cast(intent: Intent, controls: PlaybackControls): Playback {
-        val local = localAddress() ?: return Playback.Failure(R.string.connect_wifi)
+    private suspend fun cast(intent: Intent, controls: PlaybackControls, history: PlaybackLog): Playback {
+        val local = localAddress() ?: run {
+            history.record(Event.NO_NETWORK)
+            return Playback.Failure(R.string.connect_wifi)
+        }
         val source = intent.dataString
         fun service(key: String) = intent.getStringExtra(key)?.let { url ->
             DlnaRenderer.Service(requireNotNull(intent.getStringExtra(key + "Type")), url.toHttpUrl())
@@ -332,13 +341,22 @@ class PlaybackService : Service() {
                         else -> PlaybackState.STATE_BUFFERING
                     }, position)
                 }
-                val finished = tv.monitor(controls.commands, controls::completed, proxy::hasRecentProgress, controls::report)
+                val finished = tv.monitor(controls.commands, controls::completed, proxy::hasRecentProgress,
+                    onEvent = { event, code ->
+                        history.source(proxy.sourceState(), proxy.latestRead)
+                        history.record(event, code)
+                    }) { status ->
+                    history.source(proxy.sourceState(), proxy.latestRead)
+                    history.status(status)
+                    controls.report(status)
+                }
                 return when {
                     proxy.sourceState() == StreamProxy.Source.FAILED -> Playback.Failure(R.string.source_unavailable)
                     !finished -> videoRejected()
                     else -> Playback.Finished
                 }
             } finally {
+                history.source(proxy.sourceState(), proxy.latestRead)
                 controls.close()
                 if (!currentCoroutineContext().isActive) runCatching { tv.stop() }
             }

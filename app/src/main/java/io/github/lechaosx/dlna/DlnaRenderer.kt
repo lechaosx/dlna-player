@@ -1,5 +1,6 @@
 package io.github.lechaosx.dlna
 
+import io.github.lechaosx.dlna.PlaybackLog.Event
 import java.io.IOException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
@@ -177,10 +178,11 @@ class DlnaRenderer(
         client.command("Seek", "<Unit>REL_TIME</Unit><Target>$target</Target>")
     }
 
-    suspend fun monitor(
+    internal suspend fun monitor(
         commands: Channel<Command> = Channel(Channel.BUFFERED),
         completed: (Command, Boolean) -> Unit = { _, _ -> },
         hasRecentProgress: () -> Boolean = { false },
+        onEvent: (Event, Int?) -> Unit = { _, _ -> },
         onState: (Status) -> Unit,
     ): Boolean {
         var playing = false
@@ -251,13 +253,21 @@ class DlnaRenderer(
             }
             coroutineContext.ensureActive()
             val current = try {
-                state().also { errors = 0 }
+                state().also {
+                    if (errors > 0) onEvent(Event.CONTROL_RECOVERED, null)
+                    errors = 0
+                }
             } catch (e: IOException) {
+                coroutineContext.ensureActive()
+                if (errors == 0) onEvent(Event.CONTROL_FAILED, (e as? RendererFault)?.code)
                 if (++errors >= 3 && !hasRecentProgress()) throw e
                 continue
             }
             when (current) {
-                "ERROR_OCCURRED" -> return false
+                "ERROR_OCCURRED" -> {
+                    onEvent(Event.DEVICE_ERROR, null)
+                    return false
+                }
                 "TRANSITIONING", "LG_TRANSITIONING" -> attempts = 0
                 "PLAYING", "PAUSED_PLAYBACK" -> {
                     if (current == "PLAYING") playing = true else attempts = 0
@@ -270,12 +280,16 @@ class DlnaRenderer(
                     coroutineContext.ensureActive()
                     volume = readVolume()
                 }
-                "STOPPED", "NO_MEDIA_PRESENT" -> if (playing) return true else continue
+                "STOPPED", "NO_MEDIA_PRESENT" -> if (playing) {
+                    onEvent(Event.DEVICE_STOPPED, null)
+                    return true
+                } else continue
                 else -> continue
             }
             coroutineContext.ensureActive()
             onState(Status(current, position, volume))
         }
+        onEvent(Event.START_TIMEOUT, null)
         return false
     }
 

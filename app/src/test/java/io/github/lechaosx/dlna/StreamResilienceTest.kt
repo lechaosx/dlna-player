@@ -1,6 +1,7 @@
 package io.github.lechaosx.dlna
 
 import com.sun.net.httpserver.HttpServer
+import io.github.lechaosx.dlna.PlaybackLog.Event
 import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.InetAddress
@@ -36,7 +37,11 @@ class StreamResilienceTest {
         server.start()
         try {
             val states = mutableListOf<String>()
-            assertFalse(renderer.monitor(hasRecentProgress = { true }) { states += it.state })
+            val events = mutableListOf<Event>()
+            assertFalse(renderer.monitor(hasRecentProgress = { true }, onEvent = { event, _ -> events += event }) {
+                states += it.state
+            })
+            assertEquals(listOf(Event.CONTROL_FAILED, Event.CONTROL_RECOVERED, Event.DEVICE_ERROR), events)
             assertEquals(listOf("PLAYING", "PLAYING"), states)
             polls = 0
             val stopped = runCatching { renderer.monitor(hasRecentProgress = { false }) {} }

@@ -128,6 +128,7 @@ class StreamProxy(
     // A seek can leave an earlier request blocked after the TV starts reading a new range.
     @Volatile private var latest: VideoRequest? = null
     @Volatile private var lastRead = 0L
+    internal val latestRead get() = latest?.readAt ?: 0L
 
     internal fun hasRecentProgress(now: Long = System.nanoTime()): Boolean {
         val last = lastRead
@@ -147,12 +148,18 @@ class StreamProxy(
     private inner class VideoRequest {
         @Volatile var pendingSince = System.nanoTime()
         @Volatile var failed = false
+        @Volatile var readAt = 0L
 
         fun track(stream: java.io.InputStream) = object : FilterInputStream(stream) {
             override fun read(buffer: ByteArray, offset: Int, count: Int): Int {
                 pendingSince = System.nanoTime()
                 try {
-                    return super.read(buffer, offset, count).also { if (it > 0) lastRead = System.nanoTime() }
+                    return super.read(buffer, offset, count).also {
+                        if (it > 0) {
+                            readAt = System.nanoTime()
+                            lastRead = readAt
+                        }
+                    }
                 } catch (e: IOException) {
                     failed = true
                     throw e

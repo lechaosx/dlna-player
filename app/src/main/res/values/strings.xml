@@ -28,4 +28,22 @@
     <string name="playback_failed">This device couldn’t play the video</string>
     <string name="choose_another_device">Choose another device</string>
     <string name="retry">Retry</string>
+    <string name="playback_log">Playback log</string>
+    <string name="log_empty">No playback events yet.</string>
+    <string name="log_clear">Clear</string>
+    <string name="log_confirm">Clear all playback events?</string>
+    <string name="log_start">Connecting to the device</string>
+    <string name="log_playing">Playing</string>
+    <string name="log_paused">Paused</string>
+    <string name="log_buffering">Buffering</string>
+    <string name="log_source_waiting">Waiting for data from the video source</string>
+    <string name="log_source_failed">Couldn’t read data from the video source</string>
+    <string name="log_source_recovered">Video source responded again</string>
+    <string name="log_control_failed">Couldn’t get playback status from the device</string>
+    <string name="log_control_recovered">Device reported playback status again</string>
+    <string name="log_device_stopped">Device reported that playback ended</string>
+    <string name="log_device_error">Device reported a playback error</string>
+    <string name="log_user_stop">Stop requested on the phone</string>
+    <string name="log_no_network">Local network unavailable</string>
+    <string name="log_start_timeout">Device didn’t confirm playback in time</string>
 </resources>
