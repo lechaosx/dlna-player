@@ -26,6 +26,7 @@ import android.widget.Button
 import android.widget.ImageButton
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.SeekBar
 import android.widget.TextView
@@ -461,12 +462,22 @@ class PlaybackActivity : Activity() {
         })
         val rows = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         content.addView(rows, MATCH_PARENT, WRAP_CONTENT)
-        content.addView(TextView(this).apply {
+        val search = LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, space, 0, 0)
+        }
+        search.addView(ProgressBar(this, null, android.R.attr.progressBarStyleSmall).apply {
+            isIndeterminate = true
+            indeterminateTintList = getColorStateList(R.color.teal)
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        }, space, space)
+        search.addView(TextView(this).apply {
             setText(R.string.search_devices)
             textSize = 16f
             setTextColor(getColor(R.color.teal))
-            setPadding(0, space, 0, 0)
+            setPaddingRelative(space / 3, 0, 0, 0)
         })
+        content.addView(search)
         picker = {
             rows.removeAllViews()
             addDivider(rows)
