@@ -18,6 +18,13 @@ Selecting a device plays a one-minute test clip.
 Your phone relays the original HTTP or HTTPS stream, so keep it connected
 during playback. Your TV needs to support the video and audio formats.
 
+If your video app runs a streaming server on your phone, let it run in the
+background so playback can continue when you lock the screen. In Stremio
+2.8 or later, enable **Server → Run in the background**.
+
+If playback stops unexpectedly, open **Playback log** in DLNA Player to
+check for errors reading the video source or reaching the TV.
+
 ## Build
 
 With Nix on Linux, run `nix develop -c gradle assembleDebug`. The APK lands in
