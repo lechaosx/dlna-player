@@ -27,7 +27,6 @@ import android.widget.FrameLayout
 import android.widget.ImageButton
 import android.widget.ImageView
 import android.widget.LinearLayout
-import android.widget.PopupMenu
 import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.SeekBar
@@ -320,17 +319,11 @@ class PlaybackActivity : Activity() {
                 view.setPadding(bars.left, bars.top, bars.right, bars.bottom)
                 insets
             }
-            addView(ImageButton(context, null, android.R.attr.actionOverflowButtonStyle).apply {
-                setColorFilter(getColor(R.color.cream))
-                setOnClickListener { anchor ->
-                    PopupMenu(context, anchor, Gravity.END).apply {
-                        menu.add(R.string.playback_log).setOnMenuItemClickListener {
-                            startActivity(Intent(context, PlaybackLogActivity::class.java))
-                            true
-                        }
-                        show()
-                    }
-                }
+            addView(ImageButton(context, null, android.R.attr.borderlessButtonStyle).apply {
+                setImageResource(R.drawable.history)
+                contentDescription = getString(R.string.playback_log)
+                tooltipText = contentDescription
+                setOnClickListener { startActivity(Intent(context, PlaybackLogActivity::class.java)) }
             }, FrameLayout.LayoutParams(space * 2, space * 2, Gravity.TOP or Gravity.END).apply {
                 marginEnd = space / 3
             })
