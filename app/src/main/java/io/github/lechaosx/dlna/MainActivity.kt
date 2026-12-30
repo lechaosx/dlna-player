@@ -202,7 +202,14 @@ class PlaybackActivity : Activity() {
     }
 
     private fun stopCasting() {
+        val isTest = when (val current = PlaybackService.playback.value) {
+            is Playback.Starting -> current.isTest
+            is Playback.Playing -> current.isTest
+            else -> return
+        }
+        // Queue STOP before the user can start another session from home.
         startService(Intent(this, PlaybackService::class.java).setAction(PlaybackService.STOP))
+        if (isTest) showHome()
     }
 
     override fun onStart() {
@@ -389,7 +396,7 @@ class PlaybackActivity : Activity() {
             setTextColor(getColor(R.color.cream))
             setCompoundDrawablesRelativeWithIntrinsicBounds(R.drawable.stop, 0, 0, 0)
             compoundDrawablePadding = space / 3
-            setOnClickListener { controls()?.stop() }
+            setOnClickListener { stopCasting() }
         }, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { topMargin = space })
         var dragging = false
         seek.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {

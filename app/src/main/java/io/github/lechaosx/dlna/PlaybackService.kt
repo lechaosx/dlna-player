@@ -27,13 +27,14 @@ import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
 
 sealed interface Playback {
-    data class Starting(val name: String) : Playback
+    data class Starting(val name: String, val isTest: Boolean) : Playback
     data class Playing(
         val title: String,
         val description: String,
         val duration: Long?,
         val state: PlaybackState,
         val controls: MediaController.TransportControls,
+        val isTest: Boolean,
     ) : Playback
     data class Failure(
         val message: Int,
@@ -65,7 +66,7 @@ class PlaybackService : Service() {
 
         fun start(context: Context, source: Intent, device: DlnaRenderer) {
             if (device.audioOnly) return
-            status.value = Playback.Starting(device.name)
+            status.value = Playback.Starting(device.name, source.data == null)
             context.startForegroundService(Intent(context, PlaybackService::class.java)
                 .putExtra(Intent.EXTRA_TITLE, source.getStringExtra(Intent.EXTRA_TITLE))
                 .putExtra("device", device.name)
@@ -179,7 +180,7 @@ class PlaybackService : Service() {
         startForeground(1, notification(title, description))
     }
 
-    private fun updateMedia(title: String, description: String, state: Int, position: DlnaRenderer.Position?) {
+    private fun updateMedia(title: String, description: String, state: Int, position: DlnaRenderer.Position?, isTest: Boolean) {
         val paused = state == PlaybackState.STATE_PAUSED
         val toggle = if (paused) PlaybackState.ACTION_PLAY else PlaybackState.ACTION_PAUSE
         val seek = if (position != null) PlaybackState.ACTION_SEEK_TO else 0L
@@ -199,7 +200,7 @@ class PlaybackService : Service() {
         val changed = previous?.title != title || previous.description != description || previous.duration != position?.duration
         if (changed) media.setMetadata(metadata(title, description, position?.duration))
         media.setPlaybackState(playbackState)
-        status.value = Playback.Playing(title, description, position?.duration, playbackState, media.controller.transportControls)
+        status.value = Playback.Playing(title, description, position?.duration, playbackState, media.controller.transportControls, isTest)
         if (changed) {
             media.isActive = true
             startForeground(1, notification(title, description, paused, position != null))
@@ -228,7 +229,7 @@ class PlaybackService : Service() {
             manager.cancel(2)
             manager.createNotificationChannel(NotificationChannel("tv", getString(R.string.playback_channel), NotificationManager.IMPORTANCE_LOW))
             val name = requireNotNull(intent.getStringExtra("device"))
-            connecting(Playback.Starting(name), getString(R.string.connecting, name))
+            connecting(Playback.Starting(name, intent.data == null), getString(R.string.connecting, name))
         }
         session = scope.launch {
             if (!wasStopping) control.dispatcher.cancelAll()
@@ -339,7 +340,7 @@ class PlaybackService : Service() {
                         state == "PAUSED_PLAYBACK" -> PlaybackState.STATE_PAUSED
                         state == "PLAYING" && source == StreamProxy.Source.READY -> PlaybackState.STATE_PLAYING
                         else -> PlaybackState.STATE_BUFFERING
-                    }, position)
+                    }, position, isTest = intent.data == null)
                 }
                 val finished = tv.monitor(controls.commands, controls::completed, proxy::hasRecentProgress,
                     onEvent = { event, code ->
