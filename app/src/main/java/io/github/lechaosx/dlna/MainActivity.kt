@@ -319,25 +319,43 @@ class PlaybackActivity : Activity() {
             }
             Playback.Finished -> return finish()
         }
-        if (state is Playback.Starting) button(getString(R.string.stop), ::stopCasting)
-        setContentView(FrameLayout(this).apply {
-            if (Build.VERSION.SDK_INT >= 30) setOnApplyWindowInsetsListener { view, insets ->
-                val bars = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
-                view.setPadding(bars.left, bars.top, bars.right, bars.bottom)
-                insets
+        val header = FrameLayout(this).apply {
+            setPadding(space / 3, 0, space / 3, 0)
+            if (state is Playback.Starting || state is Playback.Playing) {
+                val connecting = state is Playback.Starting
+                addView(Button(context, null, android.R.attr.borderlessButtonStyle).apply {
+                    setText(if (connecting) android.R.string.cancel else R.string.stop)
+                    isAllCaps = false
+                    textSize = 16f
+                    minHeight = space * 2
+                    setTextColor(getColor(R.color.cream))
+                    val icon = if (connecting) R.drawable.cancel else R.drawable.stop
+                    setCompoundDrawablesRelativeWithIntrinsicBounds(icon, 0, 0, 0)
+                    compoundDrawablePadding = space / 3
+                    setOnClickListener { stopCasting() }
+                }, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.CENTER_VERTICAL or Gravity.START).apply {
+                    marginEnd = space * 2
+                })
             }
             addView(ImageButton(context, null, android.R.attr.borderlessButtonStyle).apply {
                 setImageResource(R.drawable.history)
                 contentDescription = getString(R.string.playback_log)
                 tooltipText = contentDescription
                 setOnClickListener { startActivity(Intent(context, PlaybackLogActivity::class.java)) }
-            }, FrameLayout.LayoutParams(space * 2, space * 2, Gravity.TOP or Gravity.END).apply {
-                marginEnd = space / 3
-            })
+            }, FrameLayout.LayoutParams(space * 2, space * 2, Gravity.CENTER_VERTICAL or Gravity.END))
+        }
+        setContentView(LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            if (Build.VERSION.SDK_INT >= 30) setOnApplyWindowInsetsListener { view, insets ->
+                val bars = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
+                view.setPadding(bars.left, bars.top, bars.right, bars.bottom)
+                insets
+            }
+            addView(header, MATCH_PARENT, WRAP_CONTENT)
             addView(ScrollView(context).apply {
                 isFillViewport = true
                 addView(content)
-            }, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT).apply { topMargin = space * 2 })
+            }, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
         })
     }
 
@@ -389,15 +407,6 @@ class PlaybackActivity : Activity() {
         val forward = control(getString(R.string.forward_10), R.drawable.forward_10) {
             controls()?.sendCustomAction(PlaybackService.FORWARD, null)
         }
-        content.addView(Button(this, null, android.R.attr.borderlessButtonStyle).apply {
-            text = getString(R.string.stop)
-            isAllCaps = false
-            textSize = 16f
-            setTextColor(getColor(R.color.cream))
-            setCompoundDrawablesRelativeWithIntrinsicBounds(R.drawable.stop, 0, 0, 0)
-            compoundDrawablePadding = space / 3
-            setOnClickListener { stopCasting() }
-        }, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { topMargin = space })
         var dragging = false
         seek.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
             override fun onStartTrackingTouch(bar: SeekBar) { dragging = true }

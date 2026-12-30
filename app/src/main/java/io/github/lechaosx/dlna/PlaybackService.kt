@@ -109,11 +109,8 @@ class PlaybackService : Service() {
                 startService(Intent(this@PlaybackService, PlaybackService::class.java).setAction(STOP))
             }
             override fun onCustomAction(action: String, extras: android.os.Bundle?) {
-                when (action) {
-                    STOP -> onStop()
-                    TOGGLE -> commands?.toggle()
-                    else -> command(action)?.let { commands?.send(it) }
-                }
+                if (action == TOGGLE) commands?.toggle()
+                else command(action)?.let { commands?.send(it) }
             }
         })
     }
@@ -133,11 +130,6 @@ class PlaybackService : Service() {
 
     private fun notification(title: String, description: String, paused: Boolean? = null, seekable: Boolean = false): Notification {
         val style = Notification.MediaStyle().setMediaSession(media.sessionToken)
-        when {
-            paused == null -> style.setShowActionsInCompactView(0)
-            seekable -> style.setShowActionsInCompactView(0, 1, 2)
-            else -> style.setShowActionsInCompactView(0, 1)
-        }
         return Notification.Builder(this, "tv")
             .setSmallIcon(R.drawable.tv)
             .setLargeIcon(art)
@@ -149,13 +141,14 @@ class PlaybackService : Service() {
             .setOngoing(true)
             .apply {
                 if (paused != null) {
+                    if (seekable) style.setShowActionsInCompactView(0, 1, 2)
+                    else style.setShowActionsInCompactView(0)
                     if (seekable) addAction(action(BACK, getString(R.string.back_10), R.drawable.back_10))
                     addAction(if (paused) action("play", getString(R.string.play), R.drawable.play)
                         else action("pause", getString(R.string.pause), R.drawable.pause))
                     if (seekable) addAction(action(FORWARD, getString(R.string.forward_10), R.drawable.forward_10))
                 }
             }
-            .addAction(action(STOP, getString(R.string.stop), R.drawable.stop))
             .build()
     }
 
@@ -174,7 +167,6 @@ class PlaybackService : Service() {
         media.setPlaybackState(PlaybackState.Builder()
             .setState(PlaybackState.STATE_CONNECTING, PlaybackState.PLAYBACK_POSITION_UNKNOWN, 0f)
             .setActions(PlaybackState.ACTION_STOP)
-            .addCustomAction(STOP, getString(R.string.stop), R.drawable.stop)
             .build())
         media.isActive = true
         startForeground(1, notification(title, description))
@@ -194,7 +186,6 @@ class PlaybackService : Service() {
                     addCustomAction(FORWARD, getString(R.string.forward_10), R.drawable.forward_10)
                 }
             }
-            .addCustomAction(STOP, getString(R.string.stop), R.drawable.stop)
             .build()
         val previous = status.value as? Playback.Playing
         val changed = previous?.title != title || previous.description != description || previous.duration != position?.duration
