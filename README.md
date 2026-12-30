@@ -4,6 +4,8 @@ Play videos from Android apps on a DLNA-capable TV, even an older one
 without Chromecast. DLNA Player works as an external player on Android 8
 and later. It’s available in English and Czech.
 
+[**Download the latest APK**](https://github.com/lechaosx/dlna-player/releases/latest/download/DLNA-Player-release.apk) · [All releases](https://github.com/lechaosx/dlna-player/releases)
+
 ## Play a video
 
 1. Connect your phone and TV to the same network.
