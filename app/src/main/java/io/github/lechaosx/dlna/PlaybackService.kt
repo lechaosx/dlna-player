@@ -35,10 +35,10 @@ sealed interface Playback {
         val controls: MediaController.TransportControls,
     ) : Playback
     data class Failure(
-        val message: String,
+        val message: Int,
         val source: Intent? = null,
         val hint: String? = null,
-        val action: String = "Retry",
+        val action: Int = R.string.retry,
     ) : Playback
     data object Finished : Playback
 }
@@ -148,8 +148,8 @@ class PlaybackService : Service() {
             .apply {
                 if (paused != null) {
                     if (seekable) addAction(action(BACK, getString(R.string.back_10), R.drawable.back_10))
-                    addAction(if (paused) action("play", "Play", R.drawable.play)
-                        else action("pause", "Pause", R.drawable.pause))
+                    addAction(if (paused) action("play", getString(R.string.play), R.drawable.play)
+                        else action("pause", getString(R.string.pause), R.drawable.pause))
                     if (seekable) addAction(action(FORWARD, getString(R.string.forward_10), R.drawable.forward_10))
                 }
             }
@@ -225,9 +225,9 @@ class PlaybackService : Service() {
         } else {
             val manager = getSystemService(NotificationManager::class.java)
             manager.cancel(2)
-            manager.createNotificationChannel(NotificationChannel("tv", "Playback", NotificationManager.IMPORTANCE_LOW))
+            manager.createNotificationChannel(NotificationChannel("tv", getString(R.string.playback_channel), NotificationManager.IMPORTANCE_LOW))
             val name = requireNotNull(intent.getStringExtra("device"))
-            connecting(Playback.Starting(name), "Connecting to $name…")
+            connecting(Playback.Starting(name), getString(R.string.connecting, name))
         }
         session = scope.launch {
             if (!wasStopping) control.dispatcher.cancelAll()
@@ -244,8 +244,8 @@ class PlaybackService : Service() {
                 Log.w("DLNA", "$stage failed: $reason")
                 when {
                     e is RendererFault -> videoRejected(e.code)
-                    status.value is Playback.Playing -> Playback.Failure("Lost connection to the device")
-                    else -> Playback.Failure("Couldn’t connect to the device")
+                    status.value is Playback.Playing -> Playback.Failure(R.string.connection_lost)
+                    else -> Playback.Failure(R.string.connection_failed)
                 }
             }
             withContext(Dispatchers.Main.immediate) {
@@ -254,12 +254,12 @@ class PlaybackService : Service() {
                 media.isActive = false
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 if (result is Playback.Failure) {
-                    Log.w("DLNA", result.message)
+                    Log.w("DLNA", getString(result.message))
                     status.value = result.copy(source = intent)
                     val error = Notification.Builder(this@PlaybackService, "tv")
                         .setSmallIcon(R.drawable.tv)
                         .setContentTitle(getString(R.string.app_name))
-                        .setContentText(result.message)
+                        .setContentText(getString(result.message))
                         .setContentIntent(PendingIntent.getActivity(this@PlaybackService, 0,
                             Intent(this@PlaybackService, PlaybackActivity::class.java)
                                 .setAction(SHOW_FAILURE)
@@ -279,13 +279,13 @@ class PlaybackService : Service() {
     }
 
     private fun videoRejected(code: Int? = null) = Playback.Failure(
-        if (code == 704 || code == 714) "This device can’t play this video format"
-        else "This device couldn’t play the video",
-        action = "Choose another device",
+        if (code == 704 || code == 714) R.string.unsupported_format
+        else R.string.playback_failed,
+        action = R.string.choose_another_device,
     )
 
     private suspend fun cast(intent: Intent, controls: PlaybackControls): Playback {
-        val local = localAddress() ?: return Playback.Failure("Connect to your device’s Wi-Fi network")
+        val local = localAddress() ?: return Playback.Failure(R.string.connect_wifi)
         val source = intent.dataString
         fun service(key: String) = intent.getStringExtra(key)?.let { url ->
             DlnaRenderer.Service(requireNotNull(intent.getStringExtra(key + "Type")), url.toHttpUrl())
@@ -320,11 +320,11 @@ class PlaybackService : Service() {
                     }
                     val source = proxy.sourceState()
                     val description = when {
-                        state == "PAUSED_PLAYBACK" -> "Paused on ${tv.name}"
-                        source == StreamProxy.Source.FAILED -> "Video source unavailable"
-                        source == StreamProxy.Source.WAITING -> "Waiting for video"
-                        state == "PLAYING" -> "Streaming to ${tv.name}"
-                        else -> "Buffering on ${tv.name}"
+                        state == "PAUSED_PLAYBACK" -> getString(R.string.paused, tv.name)
+                        source == StreamProxy.Source.FAILED -> getString(R.string.source_unavailable)
+                        source == StreamProxy.Source.WAITING -> getString(R.string.waiting_for_video)
+                        state == "PLAYING" -> getString(R.string.streaming, tv.name)
+                        else -> getString(R.string.buffering, tv.name)
                     }
                     updateMedia(proxy.title, description, when {
                         state == "PAUSED_PLAYBACK" -> PlaybackState.STATE_PAUSED
@@ -334,7 +334,7 @@ class PlaybackService : Service() {
                 }
                 val finished = tv.monitor(controls.commands, controls::completed, proxy::hasRecentProgress, controls::report)
                 return when {
-                    proxy.sourceState() == StreamProxy.Source.FAILED -> Playback.Failure("Video source unavailable")
+                    proxy.sourceState() == StreamProxy.Source.FAILED -> Playback.Failure(R.string.source_unavailable)
                     !finished -> videoRejected()
                     else -> Playback.Finished
                 }

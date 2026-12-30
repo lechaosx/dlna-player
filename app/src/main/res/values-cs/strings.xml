@@ -1,0 +1,30 @@
+<resources>
+    <string name="choose_tv">Vyberte zařízení</string>
+    <string name="audio_only">%1$s\nPouze zvuk</string>
+    <string name="search_devices">Hledám zařízení…</string>
+    <string name="test_connection">Otestovat připojení</string>
+    <string name="external_player_hint">Ve své aplikaci pro přehrávání videí vyberte jako externí přehrávač <b>DLNA Player</b>.</string>
+    <string name="check_wifi">Zapněte zařízení a zkontrolujte, že je připojené ke stejné síti jako telefon.</string>
+    <string name="stop">Zastavit</string>
+    <string name="back_10">O 10 sekund zpět</string>
+    <string name="forward_10">O 10 sekund vpřed</string>
+    <string name="play">Přehrát</string>
+    <string name="pause">Pozastavit</string>
+    <string name="playback_position">Pozice přehrávání</string>
+    <string name="playback_channel">Přehrávání</string>
+    <string name="test_title">Test připojení DLNA</string>
+    <string name="connecting">Připojuji se k zařízení %1$s…</string>
+    <string name="paused">Pozastaveno na zařízení %1$s</string>
+    <string name="streaming">Přehrávám na zařízení %1$s</string>
+    <string name="buffering">Načítám video pro zařízení %1$s</string>
+    <string name="waiting_for_video">Čekám na video</string>
+    <string name="source_unavailable">Zdroj videa není dostupný</string>
+    <string name="allow_local_network">Pro vyhledání zařízení povolte přístup k místní síti</string>
+    <string name="connect_wifi">Připojte telefon ke stejné síti Wi-Fi jako zařízení</string>
+    <string name="connection_lost">Spojení se zařízením se přerušilo</string>
+    <string name="connection_failed">K zařízení se nepodařilo připojit</string>
+    <string name="unsupported_format">Toto zařízení nepodporuje formát videa</string>
+    <string name="playback_failed">Na tomto zařízení se video nepodařilo přehrát</string>
+    <string name="choose_another_device">Vybrat jiné zařízení</string>
+    <string name="retry">Zkusit znovu</string>
+</resources>

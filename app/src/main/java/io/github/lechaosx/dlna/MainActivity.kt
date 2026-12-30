@@ -108,8 +108,8 @@ class PlaybackActivity : Activity() {
             else {
                 observer?.cancel()
                 observer = null
-                render(Playback.Failure(requireNotNull(intent.getStringExtra("message")),
-                    intent.getParcelableExtra("source"), action = requireNotNull(intent.getStringExtra("action"))))
+                render(Playback.Failure(intent.getIntExtra("message", R.string.playback_failed),
+                    intent.getParcelableExtra("source"), action = intent.getIntExtra("action", R.string.retry)))
             }
             return
         }
@@ -159,7 +159,7 @@ class PlaybackActivity : Activity() {
     override fun onRequestPermissionsResult(code: Int, permissions: Array<out String>, results: IntArray) {
         super.onRequestPermissionsResult(code, permissions, results)
         if (Build.VERSION.SDK_INT >= 37 && checkSelfPermission(ACCESS_LOCAL_NETWORK) != PERMISSION_GRANTED) {
-            render(Playback.Failure("Allow local network access to find devices"))
+            render(Playback.Failure(R.string.allow_local_network))
         } else {
             showPicker()
         }
@@ -290,21 +290,21 @@ class PlaybackActivity : Activity() {
                     setCompoundDrawablesRelativeWithIntrinsicBounds(R.drawable.display, 0, 0, 0)
                     compoundDrawablePadding = space / 2
                     setOnClickListener {
-                        setIntent(Intent(Intent.ACTION_MAIN).putExtra(Intent.EXTRA_TITLE, "DLNA connection test"))
+                        setIntent(Intent(Intent.ACTION_MAIN).putExtra(Intent.EXTRA_TITLE, getString(R.string.test_title)))
                         requestCast()
                     }
                 }, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { topMargin = space * 3 })
             }
-            is Playback.Starting -> title("Connecting to ${state.name}…")
+            is Playback.Starting -> title(getString(R.string.connecting, state.name))
             is Playback.Playing -> {
                 title(state.title)
                 addControls(content, space)
                 updateControls?.invoke(state)
             }
             is Playback.Failure -> {
-                title(state.message)
+                title(getString(state.message))
                 state.hint?.let(::description)
-                button(state.action) {
+                button(getString(state.action)) {
                     state.source?.let { setIntent(it) }
                     requestCast()
                 }
@@ -327,7 +327,7 @@ class PlaybackActivity : Activity() {
         }
         content.addView(description)
         val seek = SeekBar(this).apply {
-            contentDescription = "Playback position"
+            contentDescription = getString(R.string.playback_position)
             minimumHeight = space * 2
         }
         content.addView(seek, MATCH_PARENT, WRAP_CONTENT)
@@ -355,7 +355,7 @@ class PlaybackActivity : Activity() {
         val back = control(getString(R.string.back_10), R.drawable.back_10) {
             controls()?.sendCustomAction(PlaybackService.BACK, null)
         }
-        val toggle = control("Pause", R.drawable.pause) {
+        val toggle = control(getString(R.string.pause), R.drawable.pause) {
             controls()?.sendCustomAction(PlaybackService.TOGGLE, null)
         }.apply {
             setBackgroundResource(R.drawable.toggle)
@@ -391,7 +391,7 @@ class PlaybackActivity : Activity() {
             description.text = playing.description
             val state = playing.state
             val paused = state.state == PlaybackState.STATE_PAUSED
-            toggle.contentDescription = if (paused) "Play" else "Pause"
+            toggle.contentDescription = getString(if (paused) R.string.play else R.string.pause)
             toggle.setImageResource(if (paused) R.drawable.play else R.drawable.pause)
             val duration = playing.duration
             val visibility = if (duration == null) View.GONE else View.VISIBLE

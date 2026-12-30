@@ -1,5 +1,5 @@
 <resources>
-    <string name="app_name">DLNA Player</string>
+    <string name="app_name" translatable="false">DLNA Player</string>
     <string name="choose_tv">Choose a device</string>
     <string name="audio_only">%1$s\nAudio only</string>
     <string name="search_devices">Searching for devices…</string>
@@ -9,4 +9,23 @@
     <string name="stop">Stop</string>
     <string name="back_10">Back 10 seconds</string>
     <string name="forward_10">Forward 10 seconds</string>
+    <string name="play">Play</string>
+    <string name="pause">Pause</string>
+    <string name="playback_position">Playback position</string>
+    <string name="playback_channel">Playback</string>
+    <string name="test_title">DLNA connection test</string>
+    <string name="connecting">Connecting to %1$s…</string>
+    <string name="paused">Paused on %1$s</string>
+    <string name="streaming">Streaming to %1$s</string>
+    <string name="buffering">Buffering on %1$s</string>
+    <string name="waiting_for_video">Waiting for video</string>
+    <string name="source_unavailable">Video source unavailable</string>
+    <string name="allow_local_network">Allow local network access to find devices</string>
+    <string name="connect_wifi">Connect to your device’s Wi-Fi network</string>
+    <string name="connection_lost">Lost connection to the device</string>
+    <string name="connection_failed">Couldn’t connect to the device</string>
+    <string name="unsupported_format">This device can’t play this video format</string>
+    <string name="playback_failed">This device couldn’t play the video</string>
+    <string name="choose_another_device">Choose another device</string>
+    <string name="retry">Retry</string>
 </resources>
