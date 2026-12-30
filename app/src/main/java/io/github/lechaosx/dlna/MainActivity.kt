@@ -388,6 +388,7 @@ class PlaybackActivity : Activity() {
             textSize = 16f
             setTextColor(getColor(R.color.cream))
             setCompoundDrawablesRelativeWithIntrinsicBounds(R.drawable.stop, 0, 0, 0)
+            compoundDrawablePadding = space / 3
             setOnClickListener { controls()?.stop() }
         }, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { topMargin = space })
         var dragging = false

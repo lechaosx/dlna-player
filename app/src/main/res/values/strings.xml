@@ -6,7 +6,7 @@
     <string name="test_connection">Test connection</string>
     <string name="external_player_hint">Choose <b>DLNA Player</b> as the external player in your video app.</string>
     <string name="check_wifi">Turn on your device and make sure it’s connected to the same network as your phone.</string>
-    <string name="stop">Stop</string>
+    <string name="stop">Disconnect</string>
     <string name="back_10">Back 10 seconds</string>
     <string name="forward_10">Forward 10 seconds</string>
     <string name="play">Play</string>
@@ -47,7 +47,7 @@
     <string name="log_control_recovered">Device reported playback status again</string>
     <string name="log_device_stopped">Device reported that playback ended</string>
     <string name="log_device_error">Device reported a playback error</string>
-    <string name="log_user_stop">Stop requested on the phone</string>
+    <string name="log_user_stop">Disconnect requested on the phone</string>
     <string name="log_no_network">Local network unavailable</string>
     <string name="log_start_timeout">Device didn’t confirm playback in time</string>
 </resources>

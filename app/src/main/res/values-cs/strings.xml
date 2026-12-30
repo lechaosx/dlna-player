@@ -5,7 +5,7 @@
     <string name="test_connection">Otestovat připojení</string>
     <string name="external_player_hint">Ve své aplikaci pro přehrávání videí vyberte jako externí přehrávač <b>DLNA Player</b>.</string>
     <string name="check_wifi">Zapněte zařízení a zkontrolujte, že je připojené ke stejné síti jako telefon.</string>
-    <string name="stop">Zastavit</string>
+    <string name="stop">Odpojit</string>
     <string name="back_10">O 10 sekund zpět</string>
     <string name="forward_10">O 10 sekund vpřed</string>
     <string name="play">Přehrát</string>
@@ -46,7 +46,7 @@
     <string name="log_control_recovered">Zařízení opět hlásí stav přehrávání</string>
     <string name="log_device_stopped">Zařízení ohlásilo konec přehrávání</string>
     <string name="log_device_error">Zařízení ohlásilo chybu přehrávání</string>
-    <string name="log_user_stop">Požadavek na zastavení z telefonu</string>
+    <string name="log_user_stop">Požadavek na odpojení z telefonu</string>
     <string name="log_no_network">Místní síť není dostupná</string>
     <string name="log_start_timeout">Zařízení včas nepotvrdilo spuštění přehrávání</string>
 </resources>
