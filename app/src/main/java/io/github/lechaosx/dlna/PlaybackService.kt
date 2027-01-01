@@ -15,6 +15,8 @@ import android.media.VolumeProvider
 import android.media.session.MediaController
 import android.media.session.MediaSession
 import android.media.session.PlaybackState
+import android.os.Binder
+import android.os.Bundle
 import android.util.Log
 import io.github.lechaosx.dlna.DlnaRenderer.Command
 import io.github.lechaosx.dlna.PlaybackLog.Event
@@ -45,6 +47,16 @@ sealed interface Playback {
     data object Finished : Playback
 }
 
+// The picker and service share a process, so the selected request can travel by reference.
+internal class VideoPreparation(source: String) : Binder() {
+    val client by lazy { OkHttpClient.Builder().readTimeout(0, TimeUnit.SECONDS).build() }
+    @Volatile var failed = false
+        private set
+    val headers = CoroutineScope(Dispatchers.IO).async {
+        prepareVideo(client, source).also { failed = it == null }
+    }
+}
+
 class PlaybackService : Service() {
     companion object {
         const val STOP = "stop"
@@ -68,10 +80,11 @@ class PlaybackService : Service() {
             if (isTest) context.getString(R.string.connecting, name) else context.getString(R.string.preparing), isTest
         )
 
-        fun start(context: Context, source: Intent, device: DlnaRenderer) {
+        internal fun start(context: Context, source: Intent, device: DlnaRenderer, preparation: VideoPreparation?) {
             if (device.audioOnly) return
             status.value = initialStatus(context, device.name, source.data == null)
             context.startForegroundService(Intent(context, PlaybackService::class.java)
+                .putExtras(Bundle().apply { putBinder("preparation", preparation?.takeUnless { it.failed }) })
                 .putExtra(Intent.EXTRA_TITLE, source.getStringExtra(Intent.EXTRA_TITLE))
                 .putExtra("device", device.name)
                 .putExtra("transport", device.transport.endpoint.toString())
@@ -215,6 +228,10 @@ class PlaybackService : Service() {
         val wasStopping = stopRequested
         stopRequested = stopping
         val previous = session
+        val preparation = intent.dataString?.let { source ->
+            intent.extras?.getBinder("preparation") as? VideoPreparation ?: VideoPreparation(source)
+        }
+        intent.removeExtra("preparation")
         commands?.close()
         val controls = PlaybackControls()
         commands = controls
@@ -240,7 +257,7 @@ class PlaybackService : Service() {
                 else -> Event.PREPARING
             })
             val result = try {
-                if (stopping) Playback.Finished else cast(intent, controls, history)
+                if (stopping) Playback.Finished else cast(intent, controls, history, preparation)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -284,6 +301,7 @@ class PlaybackService : Service() {
                 stopSelf()
             }
         }
+        session?.invokeOnCompletion { preparation?.headers?.cancel() }
         return START_NOT_STICKY
     }
 
@@ -293,7 +311,9 @@ class PlaybackService : Service() {
         action = R.string.choose_another_device,
     )
 
-    private suspend fun cast(intent: Intent, controls: PlaybackControls, history: PlaybackLog): Playback {
+    private suspend fun cast(
+        intent: Intent, controls: PlaybackControls, history: PlaybackLog, preparation: VideoPreparation?,
+    ): Playback {
         val local = localAddress() ?: run {
             history.record(Event.NO_NETWORK)
             return Playback.Failure(R.string.connect_wifi)
@@ -305,10 +325,9 @@ class PlaybackService : Service() {
         val transport = requireNotNull(service("transport"))
         val tv = DlnaRenderer(requireNotNull(intent.getStringExtra("device")), transport.endpoint.host,
             InetAddress.getByName(transport.endpoint.host), control, transport, service("rendering"))
-        val client = if (source == null) testVideoClient(resources.openRawResource(R.raw.tv_test).use { it.readBytes() })
-            else OkHttpClient.Builder().readTimeout(0, TimeUnit.SECONDS).build()
+        val client = preparation?.client ?: testVideoClient(resources.openRawResource(R.raw.tv_test).use { it.readBytes() })
         val title = intent.getStringExtra(Intent.EXTRA_TITLE)
-        val prepared = if (source == null) null else prepareVideo(client, source) ?: run {
+        val prepared = if (preparation == null) null else preparation.headers.await() ?: run {
             history.source(StreamProxy.Source.FAILED)
             return Playback.Failure(R.string.source_unavailable)
         }

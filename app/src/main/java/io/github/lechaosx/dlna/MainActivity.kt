@@ -70,6 +70,7 @@ class PlaybackActivity : Activity() {
     private var testBack: OnBackInvokedCallback? = null
     private var picker: (() -> Unit)? = null
     private var discovery: Job? = null
+    private var preparation: VideoPreparation? = null
     private var resumed = false
     private val probes by lazy {
         OkHttpClient.Builder().followRedirects(false).callTimeout(5, TimeUnit.SECONDS).build()
@@ -191,6 +192,8 @@ class PlaybackActivity : Activity() {
 
     private fun stopDiscovery() {
         if (discovery == null) return
+        preparation?.headers?.cancel()
+        preparation = null
         discovery?.cancel()
         discovery = null
         probes.dispatcher.cancelAll()
@@ -517,6 +520,7 @@ class PlaybackActivity : Activity() {
             rows.removeAllViews()
             addDivider(rows)
             searchLabel.setText(R.string.search_devices)
+            preparation = intent.dataString?.let(::VideoPreparation)
             discovery = scope.launch { searchDevices(rows, space, searchLabel) }
         }
         showDeviceList(content)
@@ -545,9 +549,10 @@ class PlaybackActivity : Activity() {
             for (index in start until devices.size) {
                 addDevice(rows, devices[index], space) {
                     if (discovery != null) {
+                        PlaybackService.start(this, intent, shown[index], preparation)
+                        preparation = null
                         stopDiscovery()
                         picker = null
-                        PlaybackService.start(this, intent, shown[index])
                         observe()
                     }
                 }
