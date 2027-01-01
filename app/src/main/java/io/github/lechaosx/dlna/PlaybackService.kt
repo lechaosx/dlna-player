@@ -7,6 +7,8 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Intent
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.graphics.drawable.Icon
 import android.media.MediaMetadata
 import android.media.VolumeProvider
@@ -85,6 +87,16 @@ class PlaybackService : Service() {
     private var stopRequested = false
     private var commands: PlaybackControls? = null
     private lateinit var media: MediaSession
+    // HyperOS overlays the app badge and uses the launcher icon again if artwork is missing.
+    private val art by lazy {
+        Bitmap.createBitmap(256, 256, Bitmap.Config.ARGB_8888).also { bitmap ->
+            bitmap.eraseColor(getColor(R.color.navy))
+            requireNotNull(getDrawable(R.drawable.display)).apply {
+                setBounds(26, 20, 220, 214)
+                draw(Canvas(bitmap))
+            }
+        }
+    }
 
     override fun onCreate() {
         super.onCreate()
@@ -121,6 +133,7 @@ class PlaybackService : Service() {
         val style = Notification.MediaStyle().setMediaSession(media.sessionToken)
         return Notification.Builder(this, "tv")
             .setSmallIcon(R.drawable.tv)
+            .setLargeIcon(art)
             .setStyle(style)
             .setContentIntent(showPlayback())
             .setContentTitle(title)
@@ -144,6 +157,7 @@ class PlaybackService : Service() {
         MediaMetadata.Builder()
             .putString(MediaMetadata.METADATA_KEY_TITLE, title)
             .putString(MediaMetadata.METADATA_KEY_ARTIST, description)
+            .putBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART, art)
             .apply { duration?.let { putLong(MediaMetadata.METADATA_KEY_DURATION, it) } }
             .build()
 
