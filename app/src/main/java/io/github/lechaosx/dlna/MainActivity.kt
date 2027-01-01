@@ -438,12 +438,13 @@ class PlaybackActivity : Activity() {
                 ticker = scope.launch {
                     while (true) {
                         val moving = state.playbackSpeed != 0f
-                        val delta = if (moving) SystemClock.elapsedRealtime() - state.lastPositionUpdateTime else 0
+                        val delta = if (moving) (SystemClock.elapsedRealtime() - state.lastPositionUpdateTime)
+                            .coerceAtMost(PLAYBACK_POLL_MS) else 0
                         if (!dragging) {
                             seek.progress = ((state.position + delta) / 1000).toInt()
                             elapsed.text = DateUtils.formatElapsedTime(seek.progress.toLong())
                         }
-                        if (!moving) break
+                        if (!moving || delta == PLAYBACK_POLL_MS) break
                         delay(500)
                     }
                 }

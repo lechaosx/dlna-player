@@ -7,8 +7,6 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Intent
 import android.content.Context
-import android.graphics.Bitmap
-import android.graphics.Canvas
 import android.graphics.drawable.Icon
 import android.media.MediaMetadata
 import android.media.VolumeProvider
@@ -87,15 +85,6 @@ class PlaybackService : Service() {
     private var stopRequested = false
     private var commands: PlaybackControls? = null
     private lateinit var media: MediaSession
-    private val art by lazy {
-        Bitmap.createBitmap(256, 256, Bitmap.Config.ARGB_8888).also { bitmap ->
-            bitmap.eraseColor(getColor(R.color.navy))
-            requireNotNull(getDrawable(R.drawable.tv)).apply {
-                setBounds(0, 0, bitmap.width, bitmap.height)
-                draw(Canvas(bitmap))
-            }
-        }
-    }
 
     override fun onCreate() {
         super.onCreate()
@@ -132,7 +121,6 @@ class PlaybackService : Service() {
         val style = Notification.MediaStyle().setMediaSession(media.sessionToken)
         return Notification.Builder(this, "tv")
             .setSmallIcon(R.drawable.tv)
-            .setLargeIcon(art)
             .setStyle(style)
             .setContentIntent(showPlayback())
             .setContentTitle(title)
@@ -156,7 +144,6 @@ class PlaybackService : Service() {
         MediaMetadata.Builder()
             .putString(MediaMetadata.METADATA_KEY_TITLE, title)
             .putString(MediaMetadata.METADATA_KEY_ARTIST, description)
-            .putBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART, art)
             .apply { duration?.let { putLong(MediaMetadata.METADATA_KEY_DURATION, it) } }
             .build()
 
@@ -324,6 +311,7 @@ class PlaybackService : Service() {
                         state == "PAUSED_PLAYBACK" -> getString(R.string.paused, tv.name)
                         source == StreamProxy.Source.FAILED -> getString(R.string.source_unavailable)
                         source == StreamProxy.Source.WAITING -> getString(R.string.waiting_for_video)
+                        state == "WAITING_FOR_DEVICE" -> getString(R.string.waiting_for_device)
                         state == "PLAYING" -> getString(R.string.streaming, tv.name)
                         else -> getString(R.string.buffering, tv.name)
                     }
@@ -335,12 +323,14 @@ class PlaybackService : Service() {
                 }
                 val finished = tv.monitor(controls.commands, controls::completed, proxy::hasRecentProgress,
                     onEvent = { event, code ->
+                        if (event == Event.CONTROL_FAILED) controls.pollFailed()
                         history.source(proxy.sourceState(), proxy.latestRead)
                         history.record(event, code)
                     }) { status ->
-                    history.source(proxy.sourceState(), proxy.latestRead)
+                    val source = proxy.sourceState()
+                    history.source(source, proxy.latestRead)
                     history.status(status)
-                    controls.report(status)
+                    controls.report(status, waiting = source != StreamProxy.Source.READY)
                 }
                 return when {
                     proxy.sourceState() == StreamProxy.Source.FAILED -> Playback.Failure(R.string.source_unavailable)

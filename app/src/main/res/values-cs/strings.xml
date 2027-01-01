@@ -18,6 +18,7 @@
     <string name="streaming">Přehrávám na zařízení %1$s</string>
     <string name="buffering">Načítám video pro zařízení %1$s</string>
     <string name="waiting_for_video">Čekám na video</string>
+    <string name="waiting_for_device">Čekám na stav zařízení</string>
     <string name="source_unavailable">Zdroj videa není dostupný</string>
     <string name="allow_local_network">Pro vyhledání zařízení povolte přístup k místní síti</string>
     <string name="connect_wifi">Připojte telefon ke stejné síti Wi-Fi jako zařízení</string>

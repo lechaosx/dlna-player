@@ -34,10 +34,16 @@ internal class PlaybackControls(private val clock: () -> Long = { System.nanoTim
         send(Command.SetPaused(displayed?.state != "PAUSED_PLAYBACK"))
     }
 
+    private fun Status.estimatedPosition(): DlnaRenderer.Position? {
+        val sample = position ?: return null
+        if (state != "PLAYING" || seek != null) return sample
+        val elapsed = (clock() - sampledAt).coerceAtMost(PLAYBACK_POLL_MS)
+        return sample.copy(millis = (sample.millis + elapsed).coerceAtMost(sample.duration))
+    }
+
     @Synchronized fun send(command: Command) {
         val current = displayed ?: return
-        val elapsed = if (current.state == "PLAYING" && seek == null) clock() - sampledAt else 0L
-        val position = current.position?.let { it.copy(millis = (it.millis + elapsed).coerceAtMost(it.duration)) }
+        val position = current.estimatedPosition()
         when (command) {
             is Command.Seek -> {
                 if (position == null) return
@@ -67,7 +73,14 @@ internal class PlaybackControls(private val clock: () -> Long = { System.nanoTim
         if (command === transport) transportUntil = until
     }
 
-    @Synchronized fun report(status: Status) {
+    @Synchronized fun pollFailed() {
+        val current = displayed ?: return
+        if (current.state != "PAUSED_PLAYBACK") {
+            publish(current.copy(state = "WAITING_FOR_DEVICE", position = current.estimatedPosition()))
+        }
+    }
+
+    @Synchronized fun report(status: Status, waiting: Boolean = false) {
         if (closed) return
         val now = clock()
         val target = seek
@@ -86,10 +99,15 @@ internal class PlaybackControls(private val clock: () -> Long = { System.nanoTim
         if (now >= transportUntil || transportUntil != Long.MAX_VALUE && status.state == transport?.state) {
             transport = null
         }
+        // A renderer may keep reporting PLAYING while waiting for video data.
+        val previous = displayed
+        val stalled = status.position != null && previous?.position == status.position &&
+            (previous.state == "BUFFERING" || previous.state == "PLAYING" && now - sampledAt >= PLAYBACK_POLL_MS)
         val keepPosition = seek != null || (status.state == "PAUSED_PLAYBACK" && status.position == null)
+        val state = transport?.state ?: status.state
         publish(status.copy(
             position = if (keepPosition) displayed?.position else status.position,
-            state = transport?.state ?: status.state,
+            state = if (state == "PLAYING" && (waiting || stalled)) "BUFFERING" else state,
         ))
     }
 }

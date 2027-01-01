@@ -20,6 +20,8 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import org.w3c.dom.Element
 import org.xml.sax.SAXException
 
+internal const val PLAYBACK_POLL_MS = 5000L
+
 internal class RendererFault(val code: Int?) : IOException("HTTP 500")
 
 private val time = Regex("""(\d{1,6}):([0-5]\d):([0-5]\d)(?:\.(\d+))?""")
@@ -203,7 +205,7 @@ class DlnaRenderer(
             }
         }
         while (playing || attempts++ < 60) {
-            var command = withTimeoutOrNull(if (playing) 5000L else 1500L) { commands.receive() }
+            var command = withTimeoutOrNull(if (playing) PLAYBACK_POLL_MS else 1500L) { commands.receive() }
             var targetSeek: Command.Seek? = null
             var targetTransport: Command.SetPaused? = null
             var targetVolume: Int? = null
