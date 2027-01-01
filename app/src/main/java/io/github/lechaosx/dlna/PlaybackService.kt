@@ -7,7 +7,8 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Intent
 import android.content.Context
-import android.graphics.BitmapFactory
+import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.graphics.drawable.Icon
 import android.media.MediaMetadata
 import android.media.VolumeProvider
@@ -87,7 +88,14 @@ class PlaybackService : Service() {
     private var commands: PlaybackControls? = null
     private lateinit var media: MediaSession
     // HyperOS overlays the app badge and uses the launcher icon again if artwork is missing.
-    private val art by lazy { BitmapFactory.decodeResource(resources, R.drawable.color_bars) }
+    private val art by lazy {
+        Bitmap.createBitmap(256, 256, Bitmap.Config.ARGB_8888).also { bitmap ->
+            requireNotNull(getDrawable(R.drawable.media_art)).apply {
+                setBounds(0, 0, bitmap.width, bitmap.height)
+                draw(Canvas(bitmap))
+            }
+        }
+    }
 
     override fun onCreate() {
         super.onCreate()
