@@ -27,7 +27,7 @@ import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
 
 sealed interface Playback {
-    data class Starting(val name: String, val isTest: Boolean) : Playback
+    data class Starting(val description: String, val isTest: Boolean) : Playback
     data class Playing(
         val title: String,
         val description: String,
@@ -64,9 +64,13 @@ class PlaybackService : Service() {
 
         const val SHOW_FAILURE = "show_failure"
 
+        private fun initialStatus(context: Context, name: String, isTest: Boolean) = Playback.Starting(
+            if (isTest) context.getString(R.string.connecting, name) else context.getString(R.string.preparing), isTest
+        )
+
         fun start(context: Context, source: Intent, device: DlnaRenderer) {
             if (device.audioOnly) return
-            status.value = Playback.Starting(device.name, source.data == null)
+            status.value = initialStatus(context, device.name, source.data == null)
             context.startForegroundService(Intent(context, PlaybackService::class.java)
                 .putExtra(Intent.EXTRA_TITLE, source.getStringExtra(Intent.EXTRA_TITLE))
                 .putExtra("device", device.name)
@@ -160,12 +164,15 @@ class PlaybackService : Service() {
             .apply { duration?.let { putLong(MediaMetadata.METADATA_KEY_DURATION, it) } }
             .build()
 
-    private fun connecting(state: Playback, description: String) {
+    @Synchronized private fun starting(controls: PlaybackControls, state: Playback.Starting, buffering: Boolean = false) {
+        if (commands !== controls) throw CancellationException()
         status.value = state
         val title = getString(R.string.app_name)
+        val description = state.description
         media.setMetadata(metadata(title, description))
         media.setPlaybackState(PlaybackState.Builder()
-            .setState(PlaybackState.STATE_CONNECTING, PlaybackState.PLAYBACK_POSITION_UNKNOWN, 0f)
+            .setState(if (buffering) PlaybackState.STATE_BUFFERING else PlaybackState.STATE_CONNECTING,
+                PlaybackState.PLAYBACK_POSITION_UNKNOWN, 0f)
             .setActions(PlaybackState.ACTION_STOP)
             .build())
         media.isActive = true
@@ -198,7 +205,7 @@ class PlaybackService : Service() {
         }
     }
 
-    override fun onStartCommand(intent: Intent, flags: Int, startId: Int): Int {
+    @Synchronized override fun onStartCommand(intent: Intent, flags: Int, startId: Int): Int {
         command(intent.action)?.let {
             commands?.send(it) ?: stopSelf(startId)
             return START_NOT_STICKY
@@ -220,14 +227,18 @@ class PlaybackService : Service() {
             manager.cancel(2)
             manager.createNotificationChannel(NotificationChannel("tv", getString(R.string.playback_channel), NotificationManager.IMPORTANCE_LOW))
             val name = requireNotNull(intent.getStringExtra("device"))
-            connecting(Playback.Starting(name, intent.data == null), getString(R.string.connecting, name))
+            starting(controls, initialStatus(this, name, intent.data == null))
         }
         session = scope.launch {
             if (!wasStopping) control.dispatcher.cancelAll()
             withContext(NonCancellable) { previous?.cancelAndJoin() }
             ensureActive()
             val history = PlaybackLog(noBackupFilesDir)
-            history.record(if (stopping) Event.USER_STOP else Event.START)
+            history.record(when {
+                stopping -> Event.USER_STOP
+                intent.data == null -> Event.START
+                else -> Event.PREPARING
+            })
             val result = try {
                 if (stopping) Playback.Finished else cast(intent, controls, history)
             } catch (e: CancellationException) {
@@ -297,11 +308,26 @@ class PlaybackService : Service() {
         val client = if (source == null) testVideoClient(resources.openRawResource(R.raw.tv_test).use { it.readBytes() })
             else OkHttpClient.Builder().readTimeout(0, TimeUnit.SECONDS).build()
         val title = intent.getStringExtra(Intent.EXTRA_TITLE)
-        StreamProxy(local, tv.address, client, source ?: "http://localhost/test.mp4", intent.type, title).use { proxy ->
+        val prepared = if (source == null) null else prepareVideo(client, source) ?: run {
+            history.source(StreamProxy.Source.FAILED)
+            return Playback.Failure(R.string.source_unavailable)
+        }
+        StreamProxy(local, tv.address, client, source ?: "http://localhost/test.mp4", intent.type, title, prepared).use { proxy ->
             val features = proxy.features
-            currentCoroutineContext().ensureActive()
+            val context = currentCoroutineContext()
+            context.ensureActive()
+            if (source != null) {
+                starting(controls, Playback.Starting(getString(R.string.connecting, tv.name), false))
+                history.record(Event.START)
+            }
+            context.ensureActive()
             try {
-                tv.play(proxy.url, proxy.mime, proxy.title, features)
+                tv.play(proxy.url, proxy.mime, proxy.title, features) {
+                    context.ensureActive()
+                    starting(controls, Playback.Starting(getString(R.string.buffering, tv.name), source == null), buffering = true)
+                    history.status(DlnaRenderer.Status("TRANSITIONING", null, null))
+                    context.ensureActive()
+                }
                 val fixed = object : VolumeProvider(VOLUME_CONTROL_FIXED, 0, 0) {}
                 media.setPlaybackToRemote(fixed)
                 var provider: VolumeProvider? = null

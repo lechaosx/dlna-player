@@ -303,7 +303,7 @@ class PlaybackActivity : Activity() {
                     }
                 }, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { topMargin = space * 3 })
             }
-            is Playback.Starting -> title(getString(R.string.connecting, state.name))
+            is Playback.Starting -> title(state.description)
             is Playback.Playing -> {
                 title(state.title)
                 addControls(content, space)

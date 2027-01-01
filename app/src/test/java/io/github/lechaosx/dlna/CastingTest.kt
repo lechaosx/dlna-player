@@ -6,6 +6,9 @@ import java.net.InetSocketAddress
 import java.net.URL
 import javax.xml.parsers.DocumentBuilderFactory
 import okhttp3.OkHttpClient
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
@@ -30,6 +33,72 @@ class CastingTest {
         okhttp3.Request.Builder().url("$base/transport").build().url)
 
     @After fun shutdown() = server.stop(0)
+
+    @Test fun preparationWaitsForVideoBytesAndReusesRangeMetadata() = runBlocking {
+        java.net.ServerSocket(0, 1, host).use { origin ->
+            origin.soTimeout = 3000
+            val source = "http://127.0.0.1:${origin.localPort}/clip"
+            val preparing = async(Dispatchers.IO) { prepareVideo(client, source) }
+            origin.accept().use { socket ->
+                socket.soTimeout = 3000
+                val request = socket.getInputStream().bufferedReader().lineSequence().takeWhile { it.isNotEmpty() }.toList()
+                socket.getOutputStream().write(("HTTP/1.1 206 Partial Content\r\nContent-Length: 1\r\n" +
+                    "Content-Type: video/x-matroska\r\nContent-Range: bytes 0-0/1234\r\n\r\n").toByteArray())
+                delay(150)
+                assertFalse("Headers alone cannot start playback", preparing.isCompleted)
+                assertTrue(request.first().startsWith("GET "))
+                assertTrue("Range: bytes=0-0" in request)
+                socket.getOutputStream().write(1)
+                val headers = requireNotNull(preparing.await())
+                assertEquals("video/x-matroska", headers["Content-Type"])
+                assertEquals("bytes", headers["Accept-Ranges"])
+            }
+        }
+    }
+
+    @Test fun cancellingPreparationClosesTheBlockedSourceRead() = runBlocking {
+        java.net.ServerSocket(0, 1, host).use { origin ->
+            origin.soTimeout = 3000
+            val source = "http://127.0.0.1:${origin.localPort}/clip"
+            val preparing = async(Dispatchers.IO) { prepareVideo(client, source) }
+            origin.accept().use { socket ->
+                socket.soTimeout = 3000
+                val input = socket.getInputStream().bufferedReader()
+                while (!input.readLine().isNullOrEmpty()) {}
+                socket.getOutputStream().write("HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n".toByteArray())
+                delay(100)
+                preparing.cancel()
+                assertEquals(-1, input.read())
+                preparing.join()
+                assertTrue(preparing.isCancelled)
+            }
+        }
+    }
+
+    @Test fun preparationRejectsEmptyAndUnavailableVideo() = runBlocking {
+        for (code in listOf(200, 503)) {
+            server.createContext("/$code") { exchange ->
+                exchange.sendResponseHeaders(code, -1)
+                exchange.close()
+            }
+            assertNull(prepareVideo(client, "$base/$code"))
+        }
+    }
+
+    @Test fun preparationFallsBackToAnOrdinaryReadWhenRangeIsRejected() = runBlocking {
+        val requests = mutableListOf<String?>()
+        server.createContext("/clip.mp4") { exchange ->
+            val range = exchange.requestHeaders.getFirst("Range")
+            requests += range
+            if (range == null) {
+                exchange.sendResponseHeaders(200, 4)
+                exchange.responseBody.write("clip".toByteArray())
+            } else exchange.sendResponseHeaders(416, -1)
+            exchange.close()
+        }
+        assertNotNull(prepareVideo(client, "$base/clip.mp4"))
+        assertEquals(listOf("bytes=0-0", null), requests)
+    }
 
     @Test fun discoversDevicesAppearingLaterWithoutRepeatingRows() = runTest {
         val first = DlnaRenderer("First", "1", host, client, transport)
@@ -291,13 +360,19 @@ class CastingTest {
         }
     }
 
-    @Test fun advertisesByteSeekingWithSuppliedTitleAndVideoType() {
+    @Test fun advertisesByteSeekingWithSuppliedTitleAndVideoType() = runBlocking {
         server.createContext("/clip.mp4") { exchange ->
-            if (exchange.requestMethod == "HEAD") exchange.responseHeaders.add("Accept-Ranges", "bytes")
-            exchange.sendResponseHeaders(200, -1)
+            if (exchange.requestMethod == "HEAD") {
+                exchange.responseHeaders.add("Accept-Ranges", "bytes")
+                exchange.sendResponseHeaders(200, -1)
+            } else {
+                exchange.sendResponseHeaders(200, 1)
+                exchange.responseBody.write(0)
+            }
             exchange.close()
         }
-        StreamProxy(host, host, client, "$base/clip.mp4", "video/mp4", "Clip").use { proxy ->
+        val prepared = requireNotNull(prepareVideo(client, "$base/clip.mp4"))
+        StreamProxy(host, host, client, "$base/clip.mp4", "video/mp4", "Clip", prepared).use { proxy ->
             assertTrue(proxy.features.startsWith("DLNA.ORG_OP=01;"))
             assertEquals("Clip", proxy.title)
         }
@@ -782,13 +857,13 @@ class CastingTest {
             exchange.responseBody.use { it.write(body.toByteArray()) }
         }
         val tv = DlnaRenderer("LG", "lg", host, client, transport)
-        tv.play("$base/video.mp4", "video/mp4")
-        assertEquals(listOf("SetAVTransportURI", "Stop", "SetAVTransportURI", "Play"), actions)
+        tv.play("$base/video.mp4", "video/mp4") { actions += "buffering" }
+        assertEquals(listOf("SetAVTransportURI", "Stop", "SetAVTransportURI", "buffering", "Play"), actions)
         actions.clear()
-        assertThrows(java.io.IOException::class.java) { tv.play("$base/video.mp4", "video/mp4") }
+        assertThrows(java.io.IOException::class.java) { tv.play("$base/video.mp4", "video/mp4") { actions += "buffering" } }
         assertEquals(listOf("SetAVTransportURI"), actions)
         actions.clear()
-        assertThrows(java.io.IOException::class.java) { tv.play("$base/video.mp4", "video/mp4") }
+        assertThrows(java.io.IOException::class.java) { tv.play("$base/video.mp4", "video/mp4") { actions += "buffering" } }
         assertEquals(listOf("SetAVTransportURI", "Stop", "SetAVTransportURI"), actions)
     }
 

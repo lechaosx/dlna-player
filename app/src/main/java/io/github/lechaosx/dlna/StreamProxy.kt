@@ -14,6 +14,8 @@ import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.logging.Logger
+import kotlin.coroutines.resume
+import kotlinx.coroutines.suspendCancellableCoroutine
 import okhttp3.Call
 import okhttp3.EventListener
 import okhttp3.Headers
@@ -87,6 +89,7 @@ class StreamProxy(
     source: String,
     type: String? = null,
     title: String? = null,
+    prepared: Headers? = null,
 ) : NanoHTTPD(local.hostAddress, 0), AutoCloseable {
     // OkHttp's dispatcher stops tracking blocking calls once headers arrive, before the body is read.
     private val active = ConcurrentHashMap.newKeySet<Call>()
@@ -110,7 +113,7 @@ class StreamProxy(
     private val leaf = upstream.url.pathSegments.last()
     private val extension = leaf.substringAfterLast('.', "").lowercase()
     private val knownType = formats[extension] ?: type?.takeIf { it in formats.values }
-    private val headers by lazy { probe() }
+    private val headers by lazy { prepared ?: probe() }
     val features get() = if (headers?.get("Accept-Ranges").equals("bytes", true)) BYTE_SEEK else "*"
     val mime = knownType ?: headers?.get("Content-Type")?.substringBefore(';')?.trim()?.lowercase()
         ?.takeIf { it in formats.values } ?: "video/mp4"
@@ -268,4 +271,39 @@ class StreamProxy(
         active.forEach { it.cancel() }
         stop()
     }
+}
+
+internal suspend fun prepareVideo(client: OkHttpClient, source: String): Headers? {
+    val upstream = Request.Builder().url(source).header("Accept-Encoding", "identity").build()
+    var rejectedRange = false
+    suspend fun read(request: Request): Headers? = suspendCancellableCoroutine { continuation ->
+        val call = client.newCall(request)
+        if (request.method == "HEAD") call.timeout().timeout(4, TimeUnit.SECONDS)
+        continuation.invokeOnCancellation { call.cancel() }
+        val headers = try {
+            call.execute().use { response ->
+                when {
+                    request.method == "HEAD" -> response.headers.takeIf { response.isSuccessful }
+                    response.code in listOf(400, 403, 416) -> {
+                        rejectedRange = true
+                        null
+                    }
+                    !response.isSuccessful || !response.body.source().request(1) -> null
+                    response.code == 206 && byteRange.matches(response.header("Content-Range").orEmpty()) ->
+                        response.headers.newBuilder().set("Accept-Ranges", "bytes").build()
+                    else -> response.headers
+                }
+            }
+        } catch (_: IOException) {
+            null
+        }
+        continuation.resume(headers)
+    }
+    val headers = read(upstream.newBuilder().header("Range", "bytes=0-0").build())
+    if (rejectedRange) return read(upstream)
+    if (headers == null || headers["Accept-Ranges"] != null) return headers
+    // Some sources advertise byte seeking only on HEAD.
+    val head = read(upstream.newBuilder().head().build())
+    return if (head?.get("Accept-Ranges").equals("bytes", true))
+        headers.newBuilder().set("Accept-Ranges", "bytes").build() else headers
 }

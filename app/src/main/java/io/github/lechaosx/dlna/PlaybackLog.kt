@@ -7,7 +7,7 @@ internal class PlaybackLog(directory: File, private val clock: () -> Long = Syst
     enum class Event {
         START, PLAYING, PAUSED, BUFFERING, SOURCE_WAITING, SOURCE_FAILED, SOURCE_RECOVERED,
         CONTROL_FAILED, CONTROL_RECOVERED, DEVICE_STOPPED, DEVICE_ERROR, USER_STOP, NO_NETWORK,
-        CONNECTION_FAILED, CONNECTION_LOST, START_TIMEOUT
+        CONNECTION_FAILED, CONNECTION_LOST, START_TIMEOUT, PREPARING
     }
 
     data class Entry(val time: Long, val event: Event, val detail: Int? = null)

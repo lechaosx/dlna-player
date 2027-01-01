@@ -13,6 +13,7 @@
     <string name="playback_position">Pozice přehrávání</string>
     <string name="playback_channel">Přehrávání</string>
     <string name="test_title">Test připojení DLNA</string>
+    <string name="preparing">Připravuji video…</string>
     <string name="connecting">Připojuji se k zařízení %1$s…</string>
     <string name="paused">Pozastaveno na zařízení %1$s</string>
     <string name="streaming">Přehrávám na zařízení %1$s</string>

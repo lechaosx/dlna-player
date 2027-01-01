@@ -168,6 +168,7 @@ class PlaybackLogActivity : Activity() {
             }
             val clock = time.format(instant)
             val message = getString(when (event) {
+                Event.PREPARING -> R.string.preparing
                 Event.START -> R.string.log_start
                 Event.PLAYING -> R.string.log_playing
                 Event.PAUSED -> R.string.log_paused

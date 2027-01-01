@@ -127,7 +127,10 @@ class DlnaRenderer(
             .post(envelope.toRequestBody("text/xml; charset=utf-8".toMediaType())).build())
     }
 
-    fun play(url: String, mime: String, title: String = "Video", features: String = "*") {
+    fun play(
+        url: String, mime: String, title: String = "Video", features: String = "*",
+        onAccepted: () -> Unit = {},
+    ) {
         val metadata = """
             <DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/"
                 xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/">
@@ -147,6 +150,7 @@ class DlnaRenderer(
             startup.command("Stop")
             startup.command("SetAVTransportURI", arguments)
         }
+        onAccepted()
         startup.command("Play", "<Speed>1</Speed>")
     }
 
