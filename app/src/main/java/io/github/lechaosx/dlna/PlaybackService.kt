@@ -87,7 +87,7 @@ class PlaybackService : Service() {
     private var commands: PlaybackControls? = null
     private lateinit var media: MediaSession
     // HyperOS overlays the app badge and uses the launcher icon again if artwork is missing.
-    private val art by lazy { BitmapFactory.decodeResource(resources, R.drawable.projector) }
+    private val art by lazy { BitmapFactory.decodeResource(resources, R.drawable.color_bars) }
 
     override fun onCreate() {
         super.onCreate()
