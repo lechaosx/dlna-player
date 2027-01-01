@@ -505,27 +505,32 @@ class PlaybackActivity : Activity() {
             indeterminateTintList = getColorStateList(R.color.teal)
             importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
         }, space, space)
-        search.addView(TextView(this).apply {
+        val searchLabel = TextView(this).apply {
             setText(R.string.search_devices)
             textSize = 16f
             setTextColor(getColor(R.color.teal))
             setPaddingRelative(space / 3, 0, 0, 0)
-        })
+        }
+        search.addView(searchLabel)
         content.addView(search)
         picker = {
             rows.removeAllViews()
             addDivider(rows)
-            discovery = scope.launch { searchDevices(rows, space) }
+            searchLabel.setText(R.string.search_devices)
+            discovery = scope.launch { searchDevices(rows, space, searchLabel) }
         }
         showDeviceList(content)
         startDiscovery()
     }
 
-    private suspend fun searchDevices(rows: LinearLayout, space: Int) {
+    private suspend fun searchDevices(rows: LinearLayout, space: Int, searchLabel: TextView) {
         var shown = emptyList<DlnaRenderer>()
         scanDevices {
             localAddress()?.let { discover(it, probes) } ?: emptyFlow()
         }.flowOn(Dispatchers.IO).collect { devices ->
+            if (shown.isEmpty() != devices.isEmpty()) {
+                searchLabel.setText(if (devices.isEmpty()) R.string.search_devices else R.string.search_more_devices)
+            }
             val canAppend = shown.size <= devices.size && shown.indices.all {
                 val old = shown[it]
                 val next = devices[it]
